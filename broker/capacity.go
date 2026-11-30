@@ -42,13 +42,22 @@ func (b *Broker) capacity() brokerCapacity {
 	}
 	b.clients.Range(func(_, v any) bool {
 		if c, ok := v.(*client); ok {
-			c.inflightMu.RLock()
-			out.ConnectedOutboundInflight += len(c.inflight)
-			c.inflightMu.RUnlock()
+			out.ConnectedOutboundInflight += int(c.inflightCount.Load())
 		}
 		return true
 	})
 	return out
+}
+
+// The caller owns inflightMu, or has not yet published the client.
+func (c *client) setInflight(id uint16, item *inflightElem) {
+	c.inflight[id] = item
+	c.inflightCount.Store(int64(len(c.inflight)))
+}
+
+func (c *client) removeInflight(id uint16) {
+	delete(c.inflight, id)
+	c.inflightCount.Store(int64(len(c.inflight)))
 }
 
 func (b *Broker) recordSlowConsumer(c *client) {

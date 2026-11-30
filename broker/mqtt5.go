@@ -366,8 +366,16 @@ func (c *client) processMQTT5NegativeAck(p *mqtt5.ControlPacket) bool {
 		}
 		return true
 	}
-	_ = c.removeNegativePubrec(v.PacketID)
+	if err := c.removeNegativePubrec(v.PacketID); err != nil {
+		c.Close()
+		return true
+	}
 	c.pumpMQTT5Queue()
+	if c.durable() {
+		if err := c.pumpSessionQueue(); err != nil {
+			c.Close()
+		}
+	}
 	return true
 }
 
@@ -382,7 +390,7 @@ func (c *client) removeNegativePubrec(id uint16) error {
 				return err
 			}
 		}
-		delete(c.inflight, id)
+		c.removeInflight(id)
 		if c.session != nil {
 			c.session.UpdateOutbound(c.outboundOwner, id, nil)
 		}

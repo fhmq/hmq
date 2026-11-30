@@ -108,6 +108,11 @@ is available. Retained state, transient subscribers, bridges, and external
 side effects are not part of the atomic queue transaction. A quota is not
 a global storage cap and does not reclaim journal history.
 
+Built-in stores also reclaim expired queued MQTT 5 messages while their
+subscriber is offline. Cleanup is periodic, so a quota rejection may still
+occur before the next sweep. Messages already in an inbound or outbound
+handshake are not removed by the queue sweeper.
+
 `GET /api/v1/capacity` on the private monitor listener reports the configured
 quota, queue and handshake counts/bytes, oldest known queue age, connected
 outbound inflight count, and local process totals for quota rejections and

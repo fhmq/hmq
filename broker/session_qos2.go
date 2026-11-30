@@ -68,22 +68,17 @@ func (c *client) releaseDurableQoS2(id uint16) error {
 		if err := b.publishTransientLocal(p, true); err != nil {
 			return err
 		}
-		b.pumpQoS2Subscribers(false)
+		if b.sessionDispatch == nil {
+			b.pumpQoS2Subscribers()
+		}
 	}
 	return c.writeQoS2Completion(id, found)
 }
 
-func (b *Broker) pumpQoS2Subscribers(fence bool) {
+func (b *Broker) pumpQoS2Subscribers() {
 	b.clients.Range(func(_, value any) bool {
 		sub := value.(*client)
 		if sub.durable() {
-			if fence {
-				epoch, err := b.quorumRuntime.sessions.Store.Epoch(sub.info.clientID)
-				if err != nil || epoch != sub.durableEpoch {
-					sub.Close()
-					return true
-				}
-			}
 			if err := sub.pumpSessionQueue(); err != nil {
 				sub.Close()
 			}
@@ -92,24 +87,18 @@ func (b *Broker) pumpQoS2Subscribers(fence bool) {
 	})
 }
 
-func (b *Broker) pumpQuorumSessions() {
-	t := time.NewTicker(50 * time.Millisecond)
-	defer t.Stop()
-	for {
-		select {
-		case <-b.ctx.Done():
-			return
-		case <-t.C:
-			b.pumpQoS2Subscribers(true)
-		}
-	}
-}
-
 func (c *client) deleteDurableSession() {
 	b := c.broker
 	unlock := b.lockClientConnect(c.info.clientID)
 	defer unlock()
 	if owner, _ := b.clients.Load(c.info.clientID); owner != c {
+		return
+	}
+	if qs, ok := b.sessionLog.(*quorumSessions); ok {
+		if _, err := qs.commit(quorumSessionCommand{SessionOp: "forget", ID: c.info.clientID, Version: c.durableEpoch}); err == nil {
+			b.deleteSessionIndex(c.info.clientID)
+			b.sessionMgr.Del(c.info.clientID)
+		}
 		return
 	}
 	state, version, err := b.sessionLog.Get(c.info.clientID)

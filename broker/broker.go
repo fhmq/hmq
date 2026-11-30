@@ -54,6 +54,7 @@ type Broker struct {
 	topicsMgr        *topics.Manager
 	sessionMgr       *sessions.Manager
 	sessionLog       SessionStorage
+	sessionDispatch  *sessionDispatcher
 	sessionIndex     *durableIndex
 	sessionWindow    int                  // Zero selects the production default; tests may reduce it.
 	durableRouteHook func(string, string) // Test barrier, configured before publishing.
@@ -304,6 +305,9 @@ func NewBrokerWithSessionStorage(config *Config, backend SessionStorage) (*Broke
 	b.bridgeMQ = b.config.Plugin.Bridge
 	b.ctx, b.cancel = context.WithCancel(context.Background())
 	b.wpool = pool.New(config.Worker)
+	if store, ok := b.sessionLog.(*sessionstore.Store); ok {
+		b.startSessionDispatcher(store, false)
+	}
 	if config.Cluster.Listen != "" {
 		c := config.Cluster
 		cert, err := tls.LoadX509KeyPair(c.TLS.CertFile, c.TLS.KeyFile)
@@ -394,14 +398,13 @@ func NewBrokerWithSessionStorage(config *Config, backend SessionStorage) (*Broke
 		sender.set(n)
 		close(gate)
 		if b.quorumRuntime != nil {
-			b.quorumRuntime.startConsumer(c.NodeID, c.ClusterID, b.publishCommittedLocal)
 			if b.quorumRuntime.sessions != nil {
-				b.launch(b.pumpQuorumSessions)
+				b.startSessionDispatcher(b.quorumRuntime.sessions.Store, true)
 				b.launch(func() { b.quorumRuntime.maintainHistory(b.ctx) })
 			}
+			b.quorumRuntime.startConsumer(c.NodeID, c.ClusterID, b.publishCommittedLocal)
 		}
 	}
-
 	return b, nil
 }
 
@@ -937,7 +940,27 @@ func (b *Broker) handleAdmittedConnection(typ int, conn net.Conn) error {
 		}
 	}
 	committedConnack := false
-	if b.sessionLog != nil && typ == CLIENT {
+	var releaseExpiry func()
+	if store, ok := b.sessionLog.(*sessionstore.Store); ok && typ == CLIENT {
+		releaseExpiry = sync.OnceFunc(store.HoldExpiry(c.info.clientID))
+		defer releaseExpiry()
+	}
+	if qs, ok := b.sessionLog.(*quorumSessions); ok && typ == CLIENT {
+		epoch, present, claimErr := qs.claim(c.info.clientID, msg.CleanSession, resetPersistent)
+		if claimErr != nil {
+			return claimErr
+		}
+		c.durableEpoch, connack.SessionPresent = epoch, present
+		if !msg.CleanSession && c.mqtt5 != nil {
+			saved, err := qs.Resume(c.info.clientID, epoch)
+			if err != nil {
+				return err
+			}
+			if len(saved.Inflight) > int(c.mqtt5.receiveMaximum) {
+				return errors.New("receive maximum is below saved inflight count")
+			}
+		}
+	} else if b.sessionLog != nil && typ == CLIENT {
 		rollback, prepareErr := c.prepareSessionLog(msg.CleanSession, resetPersistent)
 		defer func() {
 			if !committedConnack && rollback != nil {
@@ -1005,11 +1028,14 @@ func (b *Broker) handleAdmittedConnection(typ int, conn net.Conn) error {
 		if entry.AwaitingPubcomp {
 			status = Pubrel
 		}
-		c.inflight[id] = &inflightElem{status: status, packet: entry.Packet, timestamp: time.Now().Unix()}
+		c.setInflight(id, &inflightElem{status: status, packet: entry.Packet, timestamp: time.Now().Unix()})
 	}
 
 	if typ == CLIENT {
 		b.clients.Store(c.info.clientID, c)
+	}
+	if releaseExpiry != nil {
+		releaseExpiry()
 	}
 	unlockConnect()
 	locked = false
@@ -1191,7 +1217,9 @@ func (b *Broker) publishCommittedLocal(packet *packets.PublishPacket) error {
 		if err := store.Fanout(msg, b.config.SessionQuota); err != nil {
 			return err
 		}
-		b.pumpQoS2Subscribers(false)
+		if b.sessionDispatch == nil {
+			b.pumpQoS2Subscribers()
+		}
 		return b.publishTransientLocal(packet, true)
 	}
 	if err := b.routeDurable(packet); err != nil {

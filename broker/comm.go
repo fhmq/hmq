@@ -233,9 +233,9 @@ func (c *client) sendPublication(packet *packets.PublishPacket, shared bool, fro
 			c.stateMu.Unlock()
 			return ErrPacketIDExhausted
 		}
-		c.inflight[packet.MessageID] = &inflightElem{status: Publish, packet: packet, timestamp: time.Now().Unix()}
+		c.setInflight(packet.MessageID, &inflightElem{status: Publish, packet: packet, timestamp: time.Now().Unix()})
 		if c.session != nil && !c.session.UpdateOutbound(c.outboundOwner, packet.MessageID, &sessions.OutboundMessage{Packet: packet}) {
-			delete(c.inflight, packet.MessageID)
+			c.removeInflight(packet.MessageID)
 			c.inflightMu.Unlock()
 			c.stateMu.Unlock()
 			return errors.Join(net.ErrClosed, errWriteNotStarted)
@@ -244,7 +244,7 @@ func (c *client) sendPublication(packet *packets.PublishPacket, shared bool, fro
 		c.stateMu.Unlock()
 		if err := c.persistOutbound(packet.MessageID, &sessions.OutboundMessage{Packet: packet}); err != nil {
 			c.inflightMu.Lock()
-			delete(c.inflight, packet.MessageID)
+			c.removeInflight(packet.MessageID)
 			if c.session != nil {
 				c.session.UpdateOutbound(c.outboundOwner, packet.MessageID, nil)
 			}
@@ -257,7 +257,7 @@ func (c *client) sendPublication(packet *packets.PublishPacket, shared bool, fro
 		err := c.WriterPacket(packet)
 		if errors.Is(err, errMQTT5MessageExpired) {
 			c.inflightMu.Lock()
-			delete(c.inflight, packet.MessageID)
+			c.removeInflight(packet.MessageID)
 			c.inflightMu.Unlock()
 			if c.session != nil {
 				c.session.UpdateOutbound(c.outboundOwner, packet.MessageID, nil)
@@ -266,7 +266,7 @@ func (c *client) sendPublication(packet *packets.PublishPacket, shared bool, fro
 		}
 		if shared && (errors.Is(err, errWriteNotStarted) || errors.Is(err, errWriteZeroBytes)) {
 			c.inflightMu.Lock()
-			delete(c.inflight, packet.MessageID)
+			c.removeInflight(packet.MessageID)
 			if c.session != nil {
 				c.session.UpdateOutbound(c.outboundOwner, packet.MessageID, nil)
 			}

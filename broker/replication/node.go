@@ -214,19 +214,31 @@ func (n *Node) Leader() (raft.ServerAddress, raft.ServerID) { return n.raft.Lead
 func (n *Node) LastIndex() uint64 { return n.raft.LastIndex() }
 
 type Capacity struct {
-	Entries          int    `json:"entries"`
-	Bytes            int    `json:"bytes"`
-	MaxEntries       int    `json:"maxEntries"`
-	MaxBytes         int    `json:"maxBytes"`
-	CompactedThrough uint64 `json:"compactedThrough"`
-	CompactionFailed bool   `json:"compactionFailed"`
+	Entries          int               `json:"entries"`
+	Bytes            int               `json:"bytes"`
+	MaxEntries       int               `json:"maxEntries"`
+	MaxBytes         int               `json:"maxBytes"`
+	CompactedThrough uint64            `json:"compactedThrough"`
+	CompactionFailed bool              `json:"compactionFailed"`
+	MemberCursors    map[string]uint64 `json:"memberCursors,omitempty"`
+	PressureEntries  int               `json:"pressureEntries,omitempty"`
+	PressureBytes    int               `json:"pressureBytes,omitempty"`
 }
 
 // Capacity describes local retained application history, not Raft WAL disk use.
 func (n *Node) Capacity() Capacity {
 	n.fsm.mu.RLock()
 	defer n.fsm.mu.RUnlock()
-	return Capacity{len(n.fsm.entries), n.fsm.bytes, maxPartitionEntries, maxPartitionBytes, n.fsm.floor, n.fsm.compactFailed}
+	p := n.fsm
+	c := Capacity{Entries: len(p.entries), Bytes: p.bytes, MaxEntries: maxPartitionEntries, MaxBytes: maxPartitionBytes, CompactedThrough: p.floor, CompactionFailed: p.compactFailed}
+	if p.compact != nil {
+		c.PressureEntries, c.PressureBytes = pressureEntries, pressureBytes
+		c.MemberCursors = make(map[string]uint64, len(p.members))
+		for id := range p.members {
+			c.MemberCursors[id] = p.progress[id]
+		}
+	}
+	return c
 }
 
 func (n *Node) Floor() uint64 {
@@ -249,6 +261,10 @@ func (n *Node) HistoryTip() uint64 {
 // History returns one consistent view; consumers behind the floor must first
 // restore its checkpoint, then replay the suffix in order.
 func (n *Node) History(after uint64, limit int) (uint64, []byte, []Entry) {
+	return n.HistoryThrough(after, ^uint64(0), limit)
+}
+
+func (n *Node) HistoryThrough(after, through uint64, limit int) (uint64, []byte, []Entry) {
 	p := n.fsm
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -256,7 +272,7 @@ func (n *Node) History(after uint64, limit int) (uint64, []byte, []Entry) {
 	if after < p.floor {
 		checkpoint = bytes.Clone(p.checkpoint)
 	}
-	return p.floor, checkpoint, p.entriesLocked(after, limit)
+	return p.floor, checkpoint, p.entriesThroughLocked(after, through, limit)
 }
 
 // Entries is a local applied-state view, not a linearizable read. A follower may

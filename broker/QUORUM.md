@@ -63,24 +63,32 @@ to cursor replay, including when a crash interrupts a batch.
 ## Replicated history reclamation
 
 With session persistence, members report their own fsynced delivery cursors
-over authenticated forwarding. Raft folds only the prefix covered by **every**
-member into a deterministic checkpoint. This preserves session version
-tombstones, subscriptions, queued data, and inbound and outbound handshake
-phases. The snapshot also contains the suffix a slow member still needs, so
-installing it does not skip incomplete delivery or re-enqueue durable items.
+over authenticated forwarding. In normal operation, Raft folds the prefix
+covered by every member into a deterministic checkpoint. At 50% of the
+history entry or byte limit, it may compact up to the majority's durable
+cursor so an offline minority cannot indefinitely pin history. A returning
+node installs the checkpoint and replays the retained suffix without
+re-enqueuing durable items. It advances a delivery cursor behind the floor
+without replaying the reclaimed **transient** deliveries, and reports
+`transientDeliveryGaps` (a process-local count) in the quorum status.
+
+The checkpoint preserves durable subscriptions, queued messages, and inbound
+and outbound handshakes. Clean sessions do not leave a resumable record;
+ownership epochs come from a monotonic sequence independent of record lifetime.
+The leader commits cleanup of expired queued messages in bounded batches;
+cleaning the queue does not remove messages already in a QoS exchange.
 The broker waits for a reclaimable prefix of 128 entries or 4 MiB, then
 checkpoints and rewrites the remaining Raft WAL after a durable snapshot. The
 WAL records the required snapshot index and recovery fails closed if that
 snapshot is missing or invalid. Back up the snapshots and both WALs together.
 
-A member that stays offline or stops consuming can pin history at the fixed
-capacity until it catches up; quorum availability alone cannot safely remove
-its delivery suffix. Checkpoints over 128 MiB fail without deleting history.
-Watch `compactedThrough`, `compactionFailed` and entry/byte usage under
-`GET /api/v1/capacity`. This recycles application history; it is not a global
-disk quota or session expiry. The node-local delivery cursor WAL is append-only.
-Compact snapshots and their peer protocol require a coordinated upgrade;
-older binaries must not reopen a compacted data directory.
+If a majority stops consuming, or live session state exceeds the 128 MiB
+checkpoint limit, history can still fill. Watch `compactedThrough`,
+`compactionFailed`, `memberCursors`, and entry/byte usage under
+`GET /api/v1/capacity`. This is not a global disk quota or session expiry.
+The node-local delivery cursor WAL is periodically replaced with its latest
+durable record. The checkpoint and peer protocol require a coordinated
+upgrade; older binaries must not reopen an upgraded data directory.
 
 Retained messages/storage, shared subscriptions, will messages, standalone
 session logs, bridge plugins, directed delivery, reserved `$` publication topics

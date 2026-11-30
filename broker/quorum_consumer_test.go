@@ -121,6 +121,39 @@ func TestQuorumCursorIdentity(t *testing.T) {
 	}
 }
 
+func TestQuorumCursorCompactedRecovery(t *testing.T) {
+	dir := t.TempDir()
+	l, _, err := openQuorumCursor(dir, "a", "cluster")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for cursor := uint64(1); cursor <= 10; cursor++ {
+		if err := writeQuorumCursor(l, "a", "cluster", cursor, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeQuorumCursor(l, "a", "cluster", 11, true); err != nil {
+		t.Fatal(err)
+	}
+	if records, err := l.ReadAll(); err != nil || len(records) != 1 {
+		t.Fatalf("compacted records=%d: %v", len(records), err)
+	}
+	if err := writeQuorumCursor(l, "a", "cluster", 12, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	l, cursor, err := openQuorumCursor(dir, "a", "cluster")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if cursor != 12 {
+		t.Fatalf("cursor: got %d, want 12", cursor)
+	}
+}
+
 func TestQuorumCloseBeforeConsumerStart(t *testing.T) {
 	c := quorumTestConfigs(t)[0].Cluster
 	cert, err := tls.LoadX509KeyPair(c.TLS.CertFile, c.TLS.KeyFile)

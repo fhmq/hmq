@@ -52,13 +52,17 @@ func (s *Store) RestoreCheckpoint(data []byte) error {
 		if item.Version == 0 || item.Version > c.Sequence || validate(id, item.State) != nil {
 			return ErrCorrupt
 		}
-		entries[id] = entry{item.Version, item.State, pending(item.State)}
+		entries[id] = entry{item.Version, item.State, Usage{}}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.log != nil || s.closed {
 		return ErrInvalid
 	}
-	s.sequence, s.entries = c.Sequence, entries
+	s.sequence = c.Sequence
+	s.entries, s.metrics, s.oldest, s.expiry, s.legacy = make(map[string]entry, len(entries)), Capacity{}, timeIndex{}, timeIndex{}, 0
+	for id, e := range entries {
+		s.install(id, e, usageChange{}, true, queueTimes{})
+	}
 	return nil
 }

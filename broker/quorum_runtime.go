@@ -96,22 +96,23 @@ func validateQuorumConfig(config *Config) error {
 }
 
 type quorumRuntime struct {
-	sessions   *quorumSessions
-	forward    *quorumForward
-	mu         sync.RWMutex
-	node       *replication.Node
-	transport  *raft.NetworkTransport
-	closed     bool
-	proposals  chan struct{}
-	proposalWG sync.WaitGroup
-	cursorLog  *storage.Log
-	cursor     uint64
-	consumeErr error
-	stop       chan struct{}
-	done       chan struct{}
-	closeOnce  sync.Once
-	closeErr   error
-	started    bool
+	sessions      *quorumSessions
+	forward       *quorumForward
+	mu            sync.RWMutex
+	node          *replication.Node
+	transport     *raft.NetworkTransport
+	closed        bool
+	proposals     chan struct{}
+	proposalWG    sync.WaitGroup
+	cursorLog     *storage.Log
+	cursor        uint64
+	consumeErr    error
+	stop          chan struct{}
+	done          chan struct{}
+	closeOnce     sync.Once
+	closeErr      error
+	started       bool
+	transientGaps uint64
 }
 
 type quorumCursorRecord struct {
@@ -133,7 +134,9 @@ func openQuorumCursor(dir, id, clusterID string) (*storage.Log, uint64, error) {
 		if err := stdjson.Unmarshal(data, &record); err != nil {
 			return err
 		}
-		if record.Version != 1 || record.ID != id || record.Cluster != clusterID || (first && record.Index != 0) || (!first && record.Index <= index) {
+		if record.ID != id || record.Cluster != clusterID ||
+			first && !(record.Version == 1 && record.Index == 0 || record.Version == 2 && record.Index != 0) ||
+			!first && (record.Version != 1 || record.Index <= index) {
 			return errors.New("quorum: invalid delivery cursor identity or order")
 		}
 		first, index = false, record.Index
@@ -187,8 +190,10 @@ func openQuorumRuntimeLimited(c RouteInfo, serverTLS, clientTLS *tls.Config, quo
 	var checkpoint func([]byte, []replication.Entry) ([]byte, error)
 	if c.Quorum.SessionPersistence {
 		checkpoint = compactSessions
-		wireApplication += "/checkpoint-v2"
-		kernel.TrailingLogs = 128
+		wireApplication += "/checkpoint-v3"
+		// The snapshot already carries the retained application suffix.
+		// Keeping fewer physical logs bounds the WAL rewrite on busy nodes.
+		kernel.TrailingLogs = 32
 	}
 	if quota.Enabled() {
 		wireApplication += fmt.Sprintf("/quota-%d-%d", quota.MaxPendingMessages, quota.MaxPendingBytes)
@@ -217,7 +222,7 @@ func openQuorumRuntimeLimited(c RouteInfo, serverTLS, clientTLS *tls.Config, quo
 		_ = closeQuorumNetwork(node, transport)
 		return nil, err
 	}
-	if cursor > node.LastIndex() || cursor < node.Floor() {
+	if cursor > node.LastIndex() || cursor < node.Floor() && !c.Quorum.SessionPersistence {
 		_ = cursorLog.Close()
 		_ = closeQuorumNetwork(node, transport)
 		return nil, errors.New("quorum: delivery cursor outside retained Raft history")
@@ -247,6 +252,15 @@ func (r *quorumRuntime) maintainHistory(ctx context.Context) {
 		if err := r.sessions.restoreApplied(); err != nil {
 			log.Warn("restore Raft session checkpoint", zap.Error(err))
 			continue
+		}
+		if r.node.State() == raft.Leader {
+			now := time.Now().UTC()
+			if r.sessions.HasExpired(now) {
+				_, _ = r.sessions.commit(quorumSessionCommand{SessionOp: "expire", Time: &now})
+			}
+			if r.sessions.HasLegacySessions() {
+				_, _ = r.sessions.commit(quorumSessionCommand{SessionOp: "collect"})
+			}
 		}
 		if floor := r.node.Floor(); floor > saved {
 			if err := r.node.CheckpointWAL(); err != nil {
@@ -339,12 +353,10 @@ func (r *quorumRuntime) publish(p *packets.PublishPacket) error {
 	pub := clusterPublication(p)
 	if r.sessions != nil && p.Qos == 1 {
 		pub.QueuedAt = time.Now().UTC()
-		if r.sessions.limits.Enabled() {
-			_, err := r.sessions.commit(quorumSessionCommand{SessionOp: "publish", Message: &sessionstore.Message{
-				Topic: p.TopicName, Payload: p.Payload, QoS: p.Qos, Metadata: p.Metadata, QueuedAt: pub.QueuedAt,
-			}})
-			return err
-		}
+		_, err := r.sessions.commit(quorumSessionCommand{SessionOp: "publish", SkipExpired: true, Message: &sessionstore.Message{
+			Topic: p.TopicName, Payload: p.Payload, QoS: p.Qos, Metadata: p.Metadata, QueuedAt: pub.QueuedAt,
+		}})
+		return err
 	}
 	data, err := stdjson.Marshal(pub)
 	if err != nil {
@@ -408,6 +420,19 @@ func (c *client) processQuorumPublish(p *packets.PublishPacket) {
 
 // Each replica consumes only applied (committed) entries, never legacy frames.
 // Delivery precedes the fsync cursor: a crash can repeat a partial/full delivery.
+const quorumCursorCompactEvery = 256
+
+func writeQuorumCursor(l *storage.Log, id, clusterID string, cursor uint64, compact bool) error {
+	record := quorumCursorRecord{Version: 1, ID: id, Cluster: clusterID, Index: cursor}
+	if compact {
+		record.Version = 2
+		data, _ := stdjson.Marshal(record)
+		return l.Replace([][]byte{data})
+	}
+	data, _ := stdjson.Marshal(record)
+	return l.Append(data)
+}
+
 func (r *quorumRuntime) startConsumer(id, clusterID string, deliver func(*packets.PublishPacket) error) {
 	r.mu.Lock()
 	if r.started || r.closed {
@@ -420,6 +445,8 @@ func (r *quorumRuntime) startConsumer(id, clusterID string, deliver func(*packet
 		defer close(r.done)
 		ticker := time.NewTicker(20 * time.Millisecond)
 		defer ticker.Stop()
+		// Compact legacy append-only WALs on their first progress after open.
+		writes := quorumCursorCompactEvery - 1
 		for {
 			select {
 			case <-r.stop:
@@ -431,6 +458,15 @@ func (r *quorumRuntime) startConsumer(id, clusterID string, deliver func(*packet
 			r.mu.RUnlock()
 			entries, err := r.node.Entries(after, 64)
 			completed := after
+			gap := false
+			if errors.Is(err, replication.ErrCompacted) && r.sessions != nil {
+				// Capture the floor first. An even newer checkpoint is fine,
+				// but never persist a cursor beyond the state we restored.
+				floor := r.node.Floor()
+				if err = r.sessions.restoreApplied(); err == nil {
+					completed, gap = floor, true
+				}
+			}
 			for _, entry := range entries {
 				select {
 				case <-r.stop:
@@ -443,18 +479,29 @@ func (r *quorumRuntime) startConsumer(id, clusterID string, deliver func(*packet
 				completed = entry.Index
 			}
 			if completed > after {
-				data, _ := stdjson.Marshal(quorumCursorRecord{1, id, clusterID, completed})
-				if appendErr := r.cursorLog.Append(data); appendErr != nil {
+				writes++
+				compact := gap || writes >= quorumCursorCompactEvery
+				if appendErr := writeQuorumCursor(r.cursorLog, id, clusterID, completed, compact); appendErr != nil {
 					r.mu.Lock()
 					r.consumeErr = appendErr
 					r.mu.Unlock()
 					return // WAL errors are poisoned; reopening is required.
 				}
+				if compact {
+					writes = 0
+				}
 				r.mu.Lock()
 				r.cursor = completed
+				if gap {
+					r.transientGaps++
+					log.Warn("quorum: transient delivery cursor advanced to checkpoint", zap.Uint64("from", after), zap.Uint64("through", completed))
+				}
 				r.mu.Unlock()
 			}
 			r.mu.Lock()
+			if r.sessions != nil && errors.Is(err, replication.ErrCompacted) {
+				err = nil // Next iteration restores the advanced floor.
+			}
 			r.consumeErr = err
 			r.mu.Unlock()
 			select {
@@ -473,8 +520,8 @@ func (r *quorumRuntime) consumeEntry(entry replication.Entry, deliver func(*pack
 		if err != nil {
 			return err
 		}
-		if decodeQuorumSession(entry.Payload) != nil {
-			if res.message.Topic == "" {
+		if cmd := decodeQuorumSession(entry.Payload); cmd != nil {
+			if (cmd.SessionOp != "publish" && cmd.SessionOp != "release") || res.message.Topic == "" {
 				return nil
 			}
 			m := res.message
@@ -503,12 +550,13 @@ type quorumHealth struct {
 	ConsumerFailed bool   `json:"consumerFailed"`
 	ActiveRequests int    `json:"activeRequests"`
 	ProposalLimit  int    `json:"proposalLimit"`
+	TransientGaps  uint64 `json:"transientDeliveryGaps"`
 }
 
 func (r *quorumRuntime) health() quorumHealth {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	h := quorumHealth{State: "closed", Partitions: 1, Routing: "quorum_qos01_nonretained", Cursor: r.cursor, ConsumerFailed: r.consumeErr != nil}
+	h := quorumHealth{State: "closed", Partitions: 1, Routing: "quorum_qos01_nonretained", Cursor: r.cursor, ConsumerFailed: r.consumeErr != nil, TransientGaps: r.transientGaps}
 	if r.sessions != nil {
 		h.Routing = "quorum_qos012_nonretained"
 	}

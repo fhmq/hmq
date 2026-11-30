@@ -7,6 +7,7 @@ import (
 	"github.com/fhmq/hmq/v4/broker/packets"
 	"github.com/fhmq/hmq/v4/broker/sessionstore"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -114,6 +115,14 @@ func (c *client) durable() bool {
 
 // Never recreate a missing session or retry across a clean deletion.
 func (b *Broker) applySession(id string, batch sessionstore.Batch) error {
+	if batch.ExpectedEpoch != nil && batch.Remove == 0 && len(batch.Move) == 0 {
+		if store, ok := b.sessionLog.(interface {
+			ApplyOwned(string, sessionstore.Batch) (uint64, error)
+		}); ok {
+			_, err := store.ApplyOwned(id, batch)
+			return err
+		}
+	}
 	v, exists, _, _, err := b.sessionLog.Inspect(id, 0)
 	if err != nil {
 		return err
@@ -168,7 +177,13 @@ func (c *client) persistOutbound(id uint16, msg *sessions.OutboundMessage) error
 	} else {
 		batch.Start = map[uint16]sessionstore.Message{id: {Topic: msg.Packet.TopicName, Payload: msg.Packet.Payload, QoS: msg.Packet.Qos, Retain: msg.Packet.Retain, Metadata: packets.CloneMetadata(msg.Packet.Metadata)}}
 	}
-	_, err = c.broker.sessionLog.Apply(c.info.clientID, v, batch)
+	if store, ok := c.broker.sessionLog.(interface {
+		ApplyOwned(string, sessionstore.Batch) (uint64, error)
+	}); ok {
+		_, err = store.ApplyOwned(c.info.clientID, batch)
+	} else {
+		_, err = c.broker.sessionLog.Apply(c.info.clientID, v, batch)
+	}
 	return err
 }
 
@@ -251,6 +266,26 @@ func (c *client) loadSessionLog() error {
 	if !c.durable() {
 		return nil
 	}
+	if store, ok := c.broker.sessionLog.(interface {
+		Resume(string, uint64) (*sessionstore.State, error)
+	}); ok {
+		state, err := store.Resume(c.info.clientID, c.durableEpoch)
+		if err != nil {
+			return err
+		}
+		for filter, qos := range state.Subscriptions {
+			if err := c.session.AddTopic(filter, qos); err != nil {
+				return err
+			}
+		}
+		for id, item := range state.Inflight {
+			c.restoreSessionInflight(id, item)
+		}
+		sort.Slice(c.durableReplayIDs, func(i, j int) bool {
+			return state.Inflight[c.durableReplayIDs[i]].Sequence < state.Inflight[c.durableReplayIDs[j]].Sequence
+		})
+		return nil
+	}
 	_, exists, _, _, err := c.broker.sessionLog.Inspect(c.info.clientID, 0)
 	if err != nil {
 		return err
@@ -300,16 +335,19 @@ func (c *client) loadSessionLog() error {
 		}
 		for _, entry := range entries {
 			id, item := entry.PacketID, entry.Inflight
-			p := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
-			p.TopicName, p.Payload, p.Qos, p.MessageID = item.Message.Topic, item.Message.Payload, item.Message.QoS, id
-			p.Retain = item.Message.Retain
-			p.Metadata = packets.CloneMetadata(item.Message.Metadata)
-			c.session.SetOutbound(id, sessions.OutboundMessage{Packet: p, AwaitingPubcomp: item.Phase == sessionstore.PubRel})
-			c.durableReplayIDs = append(c.durableReplayIDs, id)
+			c.restoreSessionInflight(id, item)
 			afterSequence = item.Sequence
 		}
 	}
 	return nil
+}
+
+func (c *client) restoreSessionInflight(id uint16, item sessionstore.Inflight) {
+	p := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+	p.TopicName, p.Payload, p.Qos, p.MessageID = item.Message.Topic, item.Message.Payload, item.Message.QoS, id
+	p.Retain, p.Metadata = item.Message.Retain, item.Message.Metadata
+	c.session.SetOutbound(id, sessions.OutboundMessage{Packet: p, AwaitingPubcomp: item.Phase == sessionstore.PubRel})
+	c.durableReplayIDs = append(c.durableReplayIDs, id)
 }
 
 // The caller holds the client-ID lock through commit, CONNACK, and owner claim.
@@ -323,9 +361,6 @@ func (c *client) prepareSessionLog(clean, reset bool) (func() error, error) {
 	saved := s
 	lastWrite := uint64(0)
 	rollback := func() error {
-		if b.quorumEnabled() {
-			return nil // Never undo a committed cluster ownership change.
-		}
 		current, version, err := b.sessionLog.Get(id)
 		if err != nil {
 			return err
@@ -340,21 +375,6 @@ func (c *client) prepareSessionLog(clean, reset bool) (func() error, error) {
 		return err
 	}
 	if clean {
-		if b.quorumEnabled() {
-			epoch := v + 1
-			if epoch == 0 {
-				return nil, sessionstore.ErrInvalid
-			}
-			next := &sessionstore.State{Epoch: epoch, Transient: true}
-			if s != nil {
-				next.LastSequence = s.LastSequence
-			}
-			_, err = b.sessionLog.Put(id, v, next)
-			if err == nil {
-				c.durableEpoch = epoch
-			}
-			return nil, err
-		}
 		if s == nil {
 			return nil, nil
 		}
@@ -483,23 +503,6 @@ func (c *client) pumpSessionQueueLocked() error {
 			return nil
 		}
 		c.inflightMu.Lock()
-		messages, version, err := c.broker.sessionLog.ReadQueue(c.info.clientID, 0, 1, int(^uint(0)>>1))
-		if err != nil || len(messages) == 0 {
-			c.inflightMu.Unlock()
-			c.stateMu.Unlock()
-			return err
-		}
-		message := messages[0]
-		// Expiry applies only before the delivery enters the QoS exchange.
-		if metadata := message.Metadata; metadata != nil && !metadata.ExpiresAt.IsZero() && !time.Now().Before(metadata.ExpiresAt) {
-			_, err = c.broker.sessionLog.Apply(c.info.clientID, version, sessionstore.Batch{ExpectedEpoch: &c.durableEpoch, Remove: 1})
-			c.inflightMu.Unlock()
-			c.stateMu.Unlock()
-			if err != nil {
-				return err
-			}
-			continue
-		}
 		window := c.broker.durableWindow()
 		if c.mqtt5 != nil {
 			window = min(window, int(c.mqtt5.receiveMaximum))
@@ -521,10 +524,13 @@ func (c *client) pumpSessionQueueLocked() error {
 			c.stateMu.Unlock()
 			return nil
 		}
-		_, err = c.broker.sessionLog.Apply(c.info.clientID, version, sessionstore.Batch{ExpectedEpoch: &c.durableEpoch, Move: []uint16{id}})
-		if err != nil {
+		message, progressed, err := c.moveSessionHead(id)
+		if err != nil || !progressed || message.Topic == "" {
 			c.inflightMu.Unlock()
 			c.stateMu.Unlock()
+			if progressed && err == nil {
+				continue
+			}
 			return err
 		}
 		packet := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
@@ -532,7 +538,7 @@ func (c *client) pumpSessionQueueLocked() error {
 		packet.Metadata = packets.CloneMetadata(message.Metadata)
 		valid := c.session.UpdateOutbound(c.outboundOwner, id, &sessions.OutboundMessage{Packet: packet})
 		if valid {
-			c.inflight[id] = &inflightElem{status: Publish, packet: packet, timestamp: time.Now().Unix()}
+			c.setInflight(id, &inflightElem{status: Publish, packet: packet, timestamp: time.Now().Unix()})
 		}
 		c.inflightMu.Unlock()
 		c.stateMu.Unlock()
@@ -547,4 +553,34 @@ func (c *client) pumpSessionQueueLocked() error {
 		}
 		c.ensureRetryTimer()
 	}
+}
+
+func (c *client) moveSessionHead(id uint16) (sessionstore.Message, bool, error) {
+	store := c.broker.sessionLog
+	now := time.Now().UTC()
+	if mover, ok := store.(interface {
+		QueueOwner(string) (uint64, bool)
+		MoveHead(string, uint64, uint16, time.Time) (sessionstore.Message, bool, error)
+	}); ok {
+		epoch, pending := mover.QueueOwner(c.info.clientID)
+		if epoch != c.durableEpoch {
+			return sessionstore.Message{}, false, sessionstore.ErrConflict
+		}
+		if !pending {
+			return sessionstore.Message{}, false, nil
+		}
+		return mover.MoveHead(c.info.clientID, epoch, id, now)
+	}
+	messages, version, err := store.ReadQueue(c.info.clientID, 0, 1, int(^uint(0)>>1))
+	if err != nil || len(messages) == 0 {
+		return sessionstore.Message{}, false, err
+	}
+	message := messages[0]
+	batch := sessionstore.Batch{ExpectedEpoch: &c.durableEpoch, Move: []uint16{id}}
+	if m := message.Metadata; m != nil && !m.ExpiresAt.IsZero() && !now.Before(m.ExpiresAt) {
+		batch.Move, batch.Remove = nil, 1
+		message = sessionstore.Message{}
+	}
+	_, err = store.Apply(c.info.clientID, version, batch)
+	return message, err == nil, err
 }

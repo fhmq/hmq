@@ -187,7 +187,7 @@ failed WAL writes stop consumption until restart. Crash recovery can repeat an
 entry, including partial fanout. This is NOT exactly-once or durable subscriber
 receipt: PUBACK confirms the publication log, not every replica's delivery or a
 subscriber's acknowledgment. No-subscriber entries are considered locally routed.
-The cursor WAL is append-only; monitor disk use and kernel capacity.
+The cursor WAL is periodically compacted; monitor disk use and kernel capacity.
 
 Without `sessionPersistence` only clean online sessions are supported. Set
 `cluster.quorum.sessionPersistence: true` on every member, with fresh quorum data
@@ -204,13 +204,15 @@ Reserved `$` publication topics, directed delivery and legacy cluster messages
 cannot bypass the quorum path. No bridge side effect executes before commit.
 Session commands count toward the existing partition capacity. With session
 persistence, [checkpoint-based history reclamation](../broker/QUORUM.md#replicated-history-reclamation)
-is limited by the slowest member's durable delivery cursor. Use
-`sessionQuota` to bound pending messages per session separately.
+normally uses all delivery cursors, but can reclaim through the majority's
+durable cursor under capacity pressure. A lagging node then recovers persistent
+session state from the checkpoint, but reclaimed transient deliveries may be
+skipped. Use `sessionQuota` to bound pending messages per session separately.
 
 `GET /api/v1/cluster/quorum` reports local Raft `state`, observed `leaderID`,
 `partitions: 1`, `routing: "quorum_qos01_nonretained"` (or
 `"quorum_qos012_nonretained"`), the durable delivery
-`cursor` and `consumerFailed`. It is a local diagnostic, not a linearizable read
+`cursor`, `consumerFailed` and `transientDeliveryGaps`. It is a local diagnostic, not a linearizable read
 or proof of current quorum connectivity. Consumer errors do not reveal paths or
 payloads in this endpoint. See [runtime notes](../broker/QUORUM.md).
 `activeRequests` and `proposalLimit` describe broker request admission; they do

@@ -81,6 +81,7 @@ type client struct {
 	publishMu        sync.Mutex
 	maxAwaitingRel   int
 	inflight         map[uint16]*inflightElem
+	inflightCount    atomic.Int64
 	inflightMu       sync.RWMutex
 	mqueue           *queue.Queue
 	retryTimer       *time.Timer
@@ -343,7 +344,7 @@ func ProcessMessage(msg *Message) {
 			if c.session != nil {
 				c.session.UpdateOutbound(c.outboundOwner, ca.MessageID, nil)
 			}
-			delete(c.inflight, ca.MessageID)
+			c.removeInflight(ca.MessageID)
 		} else {
 			log.Error("Duplicated PUBACK PacketId", zap.Uint16("MessageID", ca.MessageID))
 		}
@@ -432,7 +433,7 @@ func ProcessMessage(msg *Message) {
 			if c.session != nil {
 				c.session.UpdateOutbound(c.outboundOwner, ca.MessageID, nil)
 			}
-			delete(c.inflight, ca.MessageID)
+			c.removeInflight(ca.MessageID)
 		}
 		c.inflightMu.Unlock()
 		c.outboundSendMu.Unlock()
@@ -914,6 +915,7 @@ func (c *client) close() func() {
 	c.retryTimerLock.Unlock()
 	c.inflightMu.Lock()
 	clear(c.inflight)
+	c.inflightCount.Store(0)
 	c.inflightMu.Unlock()
 	// wait for message complete
 	// time.Sleep(1 * time.Second)

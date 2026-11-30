@@ -2,6 +2,7 @@ package broker
 
 import (
 	stdjson "encoding/json"
+	"errors"
 	"net"
 	"net/http/httptest"
 	"path/filepath"
@@ -12,6 +13,48 @@ import (
 	"github.com/fhmq/hmq/v4/broker/packets"
 	"github.com/fhmq/hmq/v4/broker/sessionstore"
 )
+
+func TestSessionQuotaExpiresOfflineMQTT5Queue(t *testing.T) {
+	config := Config{Worker: 2, ExperimentalSessionLogPath: filepath.Join(t.TempDir(), "sessions.wal"),
+		SessionQuota: sessionstore.Limits{MaxPendingMessages: 1}}
+	b, err := NewBroker(&config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	sub, done := logMQTTConnect(t, b, "offline-expiry", false)
+	const topic = "limit/expiry"
+	legacyLoadSubscribe(t, sub, topic, 1)
+	_ = sub.Close()
+	<-done
+
+	p := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+	p.Qos, p.TopicName, p.Payload = 1, topic, []byte("expired")
+	m := &packets.PublishMetadata{ExpiresAt: time.Now().Add(time.Second)}
+	p.Metadata = m
+	if err := b.PublishMessage(p); err != nil {
+		t.Fatal(err)
+	}
+	p.Metadata, p.Payload = nil, []byte("replacement")
+	if err := b.PublishMessage(p); !errors.Is(err, sessionstore.ErrQuota) {
+		t.Fatalf("expected a full queue before expiry: %v", err)
+	}
+	for until := time.Now().Add(6 * time.Second); ; {
+		err := b.PublishMessage(p)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, sessionstore.ErrQuota) || time.Now().After(until) {
+			t.Fatalf("offline expiry did not free quota: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	sub, _ = logMQTTConnect(t, b, "offline-expiry", true)
+	msg, err := packets.ReadPacket(sub)
+	if got, ok := msg.(*packets.PublishPacket); err != nil || !ok || string(got.Payload) != "replacement" {
+		t.Fatalf("recovered expired or missing replacement: %#v %v", msg, err)
+	}
+}
 
 func TestSessionQuotaMQTT(t *testing.T) {
 	quota := sessionstore.Limits{MaxPendingMessages: 1}

@@ -72,6 +72,7 @@ type record struct {
 	Release      uint16    `json:"release,omitempty"`
 	SkipDelivery bool      `json:"skip_delivery,omitempty"`
 	Publication  *Message  `json:"publication,omitempty"`
+	ExpireIDs    []string  `json:"expire_ids,omitempty"`
 	At           time.Time `json:"at,omitzero"`
 }
 
@@ -98,13 +99,19 @@ type entry struct {
 }
 
 type Store struct {
-	mu       sync.Mutex
-	log      *storage.Log
-	sequence uint64
-	entries  map[string]entry // Tombstones retain versions to prevent ABA.
-	closed   bool
-	failed   error
-	limits   Limits
+	mu         sync.Mutex
+	log        *storage.Log
+	sequence   uint64
+	entries    map[string]entry // Tombstones retain versions to prevent ABA.
+	closed     bool
+	failed     error
+	limits     Limits
+	metrics    Capacity
+	oldest     timeIndex
+	expiry     timeIndex
+	expiryHeld map[string]bool
+	changed    func(string)
+	legacy     int
 }
 
 // NewReplica builds a materialized view whose durability is provided by its
@@ -243,7 +250,8 @@ func applyBatch(id string, state *State, b *Batch, legacy bool) (*State, error) 
 		}
 		next.Epoch = *b.NextEpoch
 	}
-	if state.Inflight != nil {
+	next.Inflight = state.Inflight
+	if state.Inflight != nil && (len(b.Acks)+len(b.Move)+len(b.Start) != 0) {
 		next.Inflight = make(map[uint16]Inflight, len(state.Inflight))
 		for id, item := range state.Inflight {
 			next.Inflight[id] = item
@@ -311,7 +319,8 @@ func applyBatch(id string, state *State, b *Batch, legacy bool) (*State, error) 
 		next.LastSequence++
 		next.Inflight[packetID] = Inflight{Message: message, Phase: Publish, Sequence: next.LastSequence}
 	}
-	if state.Subscriptions != nil {
+	next.Subscriptions = state.Subscriptions
+	if state.Subscriptions != nil && len(b.SetSubscriptions)+len(b.RemoveSubscriptions) != 0 {
 		next.Subscriptions = make(map[string]byte, len(state.Subscriptions))
 		for filter, qos := range state.Subscriptions {
 			next.Subscriptions[filter] = qos
@@ -326,8 +335,10 @@ func applyBatch(id string, state *State, b *Batch, legacy bool) (*State, error) 
 	for filter, qos := range b.SetSubscriptions {
 		next.Subscriptions[filter] = qos
 	}
-	next.Queue = append(next.Queue, state.Queue[b.Remove+len(b.Move):]...)
-	next.Queue = append(next.Queue, clone(&State{Queue: b.Enqueue}).Queue...)
+	next.Queue = state.Queue[b.Remove+len(b.Move):]
+	if len(b.Enqueue) != 0 {
+		next.Queue = append(next.Queue[:len(next.Queue):len(next.Queue)], clone(&State{Queue: b.Enqueue}).Queue...)
+	}
 	return next, nil
 }
 
@@ -505,7 +516,10 @@ func (s *Store) applyFanout(id string, packetID uint16, message Message, version
 			e.pending.Bytes += deliveryBytes
 		}
 		if target == id || qos > 0 {
-			s.entries[target] = entry{version, &next, e.pending}
+			s.install(target, entry{version, &next, e.pending}, usageChange{in: deltaUsage(packetID != 0 && target == id, -1, -deliveryBytes), q: deltaUsage(qos > 0, 1, deliveryBytes)}, false, queuedTimes(deliveryIf(qos > 0, message)))
+			if qos > 0 {
+				s.notify(target)
+			}
 		}
 	}
 	s.sequence = version
@@ -757,6 +771,21 @@ func OpenLimited(path string, limits Limits) (*Store, error) {
 		if r.Sequence == 0 || r.Sequence != s.sequence+1 {
 			return ErrCorrupt
 		}
+		if r.Format == 7 {
+			if r.At.IsZero() || r.Publication != nil || r.ClientID != "" || r.Batch != nil || r.State != nil || r.Release != 0 || r.SkipDelivery || len(r.ExpireIDs) == 0 || len(r.ExpireIDs) > expireSessionsPerBatch {
+				return ErrCorrupt
+			}
+			for _, id := range r.ExpireIDs {
+				if !s.expireSession(id, r.At, r.Sequence) {
+					return ErrCorrupt
+				}
+			}
+			s.sequence = r.Sequence
+			return nil
+		}
+		if len(r.ExpireIDs) != 0 {
+			return ErrCorrupt
+		}
 		if r.Format == 6 {
 			if r.Publication == nil || r.ClientID != "" || r.Batch != nil || r.State != nil || r.Release != 0 || r.SkipDelivery || !r.At.IsZero() ||
 				validate("fanout", &State{Queue: []Message{*r.Publication}}) != nil {
@@ -816,14 +845,17 @@ func OpenLimited(path string, limits Limits) (*Store, error) {
 		} else {
 			return ErrCorrupt
 		}
-		var usage Usage
-		if r.Batch == nil {
-			usage = pending(r.State)
-		} else {
-			usage = pendingAfterBatch(s.entries[r.ClientID], r.State, r.Batch)
-		}
 		s.sequence = r.Sequence
-		s.entries[r.ClientID] = entry{r.Sequence, r.State, usage}
+		if r.Batch == nil {
+			s.install(r.ClientID, entry{r.Sequence, r.State, Usage{}}, usageChange{}, true, queueTimes{})
+		} else {
+			old := s.entries[r.ClientID]
+			removed := old.state.Queue[:r.Batch.Remove+len(r.Batch.Move)]
+			change := batchUsage(old.state, r.State, r.Batch)
+			old.pending.merge(change.total(), 1)
+			s.install(r.ClientID, entry{r.Sequence, r.State, old.pending}, change, false, batchTimes(removed, r.Batch.Enqueue))
+			clear(removed)
+		}
 		return nil
 	})
 	if err != nil {
@@ -923,7 +955,8 @@ func (s *Store) Put(id string, expected uint64, state *State) (uint64, error) {
 		return 0, err
 	}
 	s.sequence = r.Sequence
-	s.entries[id] = entry{r.Sequence, r.State, pending(r.State)}
+	s.install(id, entry{r.Sequence, r.State, Usage{}}, usageChange{}, true, queueTimes{})
+	s.notify(id)
 	return r.Sequence, nil
 }
 
@@ -938,6 +971,21 @@ func (s *Store) ApplyLimited(id string, expected uint64, batch Batch, limits Lim
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.apply(id, expected, batch, limits)
+}
+
+// ApplyOwned serializes non-positional mutations against the active owner,
+// independently of concurrent appends to its queue.
+func (s *Store) ApplyOwned(id string, batch Batch) (uint64, error) {
+	return s.ApplyOwnedLimited(id, batch, s.limits)
+}
+
+func (s *Store) ApplyOwnedLimited(id string, batch Batch, limits Limits) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if batch.ExpectedEpoch == nil || batch.Remove != 0 || len(batch.Move) != 0 || s.entries[id].state == nil {
+		return 0, ErrConflict
+	}
+	return s.apply(id, s.entries[id].version, batch, limits)
 }
 
 func (s *Store) apply(id string, expected uint64, batch Batch, limits Limits) (uint64, error) {
@@ -961,7 +1009,9 @@ func (s *Store) apply(id string, expected uint64, batch Batch, limits Limits) (u
 		return 0, err
 	}
 	prev := s.entries[id]
-	usage := pendingAfterBatch(prev, next, &batch)
+	change := batchUsage(prev.state, next, &batch)
+	usage := prev.pending
+	usage.merge(change.total(), 1)
 	if !limits.admits(prev.pending, usage) {
 		return 0, ErrQuota
 	}
@@ -978,7 +1028,12 @@ func (s *Store) apply(id string, expected uint64, batch Batch, limits Limits) (u
 		return 0, err
 	}
 	s.sequence = r.Sequence
-	s.entries[id] = entry{r.Sequence, next, usage}
+	removed := batch.Remove + len(batch.Move)
+	s.install(id, entry{r.Sequence, next, usage}, change, false, batchTimes(prev.state.Queue[:removed], batch.Enqueue))
+	clear(prev.state.Queue[:removed])
+	if len(batch.Enqueue) != 0 || batch.NextEpoch != nil {
+		s.notify(id)
+	}
 	return r.Sequence, nil
 }
 

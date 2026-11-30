@@ -3,6 +3,7 @@ package broker
 import (
 	stdjson "encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,16 +29,19 @@ type SessionStorage interface {
 }
 
 type quorumSessionCommand struct {
-	SessionOp string
-	ID        string                `json:",omitempty"`
-	Version   uint64                `json:",omitempty"`
-	PacketID  uint16                `json:",omitempty"`
-	Maximum   int                   `json:",omitempty"`
-	State     *sessionstore.State   `json:",omitempty"`
-	Batch     *sessionstore.Batch   `json:",omitempty"`
-	Message   *sessionstore.Message `json:",omitempty"`
-	Time      *time.Time            `json:",omitempty"`
-	Quota     *sessionstore.Limits  `json:",omitempty"`
+	SessionOp   string
+	ID          string                `json:",omitempty"`
+	Version     uint64                `json:",omitempty"`
+	PacketID    uint16                `json:",omitempty"`
+	Maximum     int                   `json:",omitempty"`
+	State       *sessionstore.State   `json:",omitempty"`
+	Batch       *sessionstore.Batch   `json:",omitempty"`
+	Message     *sessionstore.Message `json:",omitempty"`
+	Time        *time.Time            `json:",omitempty"`
+	Quota       *sessionstore.Limits  `json:",omitempty"`
+	Clean       bool                  `json:",omitempty"`
+	Reset       bool                  `json:",omitempty"`
+	SkipExpired bool                  `json:",omitempty"`
 }
 
 func (c *quorumSessionCommand) quota() sessionstore.Limits {
@@ -59,15 +63,20 @@ func decodeQuorumSession(data []byte) *quorumSessionCommand {
 			return nil
 		}
 		return &c
-	case "barrier":
+	case "barrier", "collect":
 		return &c
-	case "put", "apply", "receive", "release":
+	case "expire":
+		if c.Time != nil && !c.Time.IsZero() {
+			return &c
+		}
+		return nil
+	case "put", "apply", "owned", "claim", "forget", "receive", "release", "move":
 		if c.ID == "" {
 			return nil
 		}
-		if c.SessionOp == "apply" && c.Batch == nil ||
+		if (c.SessionOp == "apply" || c.SessionOp == "owned") && c.Batch == nil ||
 			c.SessionOp == "receive" && (c.Message == nil || c.PacketID == 0 || c.Message.Retain || c.Message.QoS != 2) ||
-			c.SessionOp == "release" && (c.Time == nil || c.PacketID == 0) {
+			(c.SessionOp == "release" || c.SessionOp == "move") && (c.Time == nil || c.PacketID == 0) {
 			return nil
 		}
 		return &c
@@ -77,10 +86,11 @@ func decodeQuorumSession(data []byte) *quorumSessionCommand {
 }
 
 type quorumSessionResult struct {
-	version uint64
-	message sessionstore.Message
-	found   bool
-	err     error
+	version   uint64
+	message   sessionstore.Message
+	found     bool
+	err       error
+	localOnly bool
 }
 
 // The local view is rebuilt from the checkpoint and retained Raft suffix.
@@ -102,11 +112,28 @@ func applySessionEntry(store *sessionstore.Store, entry replication.Entry) (quor
 			r.version, r.err = store.Put(cmd.ID, cmd.Version, cmd.State)
 		case "apply":
 			r.version, r.err = store.ApplyLimited(cmd.ID, cmd.Version, *cmd.Batch, cmd.quota())
+		case "owned":
+			r.version, r.err = store.ApplyOwnedLimited(cmd.ID, *cmd.Batch, cmd.quota())
+		case "claim":
+			r.version, r.found, r.err = store.Claim(cmd.ID, cmd.Clean, cmd.Reset)
+		case "forget":
+			r.err = store.Forget(cmd.ID, cmd.Version)
+		case "move":
+			r.message, r.found, r.err = store.MoveHead(cmd.ID, cmd.Version, cmd.PacketID, *cmd.Time)
+			r.localOnly = true
+		case "expire":
+			r.err = store.ExpireQueued(*cmd.Time)
+		case "collect":
+			r.err = store.CollectLegacySessions()
 		case "receive":
 			r.err = store.ReceiveLimited(cmd.ID, cmd.Version, cmd.PacketID, *cmd.Message, cmd.Maximum, cmd.quota())
 		case "release":
 			r.message, r.found, r.err = store.ReleaseLimited(cmd.ID, cmd.Version, cmd.PacketID, *cmd.Time, cmd.quota())
 		case "publish":
+			if m := cmd.Message; cmd.SkipExpired && m.Metadata != nil && !m.Metadata.ExpiresAt.IsZero() &&
+				!m.QueuedAt.IsZero() && !m.Metadata.ExpiresAt.After(m.QueuedAt) {
+				return r, nil
+			}
 			r.err = store.Fanout(*cmd.Message, cmd.quota())
 			if r.err == nil {
 				r.message = *cmd.Message
@@ -153,7 +180,7 @@ func (s *quorumSessions) advance(through uint64) (quorumSessionResult, bool, err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for {
-		floor, checkpoint, entries := s.r.node.History(s.index, 64)
+		floor, checkpoint, entries := s.r.node.HistoryThrough(s.index, through, 64)
 		if len(checkpoint) != 0 {
 			if err := s.Store.RestoreCheckpoint(checkpoint); err != nil {
 				return quorumSessionResult{}, false, err
@@ -185,7 +212,11 @@ func (s *quorumSessions) advance(through uint64) (quorumSessionResult, bool, err
 			if err != nil {
 				return quorumSessionResult{}, false, err
 			}
-			s.results[e.Index] = outcome
+			// A move's response is used only by its issuing connection, not
+			// by the transient delivery consumer on every replica.
+			if f := s.r.forward; !outcome.localOnly || f != nil && strings.HasPrefix(e.ID, f.id+":"+f.boot+":") {
+				s.results[e.Index] = outcome
+			}
 			s.index = e.Index
 			if e.Index == through {
 				break
@@ -230,6 +261,11 @@ func (s *quorumSessions) commitOnce(c quorumSessionCommand) (quorumSessionResult
 			return result, err
 		}
 		if applied {
+			if c.SessionOp == "move" {
+				s.mu.Lock()
+				delete(s.results, index)
+				s.mu.Unlock()
+			}
 			return result, result.err
 		}
 		if time.Now().After(deadline) {
@@ -247,6 +283,21 @@ func (s *quorumSessions) Put(id string, version uint64, state *sessionstore.Stat
 func (s *quorumSessions) Apply(id string, version uint64, batch sessionstore.Batch) (uint64, error) {
 	r, err := s.commit(quorumSessionCommand{SessionOp: "apply", ID: id, Version: version, Batch: &batch})
 	return r.version, err
+}
+
+func (s *quorumSessions) ApplyOwned(id string, batch sessionstore.Batch) (uint64, error) {
+	r, err := s.commit(quorumSessionCommand{SessionOp: "owned", ID: id, Batch: &batch})
+	return r.version, err
+}
+
+func (s *quorumSessions) claim(id string, clean, reset bool) (uint64, bool, error) {
+	r, err := s.commit(quorumSessionCommand{SessionOp: "claim", ID: id, Clean: clean, Reset: reset})
+	return r.version, r.found, err
+}
+
+func (s *quorumSessions) MoveHead(id string, epoch uint64, packetID uint16, at time.Time) (sessionstore.Message, bool, error) {
+	r, err := s.commit(quorumSessionCommand{SessionOp: "move", ID: id, Version: epoch, PacketID: packetID, Time: &at})
+	return r.message, r.found, err
 }
 
 func (s *quorumSessions) Receive(id string, epoch uint64, packetID uint16, message sessionstore.Message, max int) error {

@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,190 @@ import (
 	"github.com/fhmq/hmq/v4/broker/sessionstore"
 	"github.com/hashicorp/raft"
 )
+
+func TestQuorumCheckpointPressureWithOfflineFollower(t *testing.T) {
+	configs := quorumTestConfigs(t)
+	nodes := make([]*Broker, len(configs))
+	open := func(i int) {
+		t.Helper()
+		node, err := NewBroker(&configs[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes[i] = node
+		t.Cleanup(node.Close)
+	}
+	for i := range configs {
+		configs[i].Worker = 2
+		configs[i].Cluster.Quorum.SessionPersistence = true
+		for j := range configs {
+			if i != j {
+				configs[i].Cluster.Seeds = append(configs[i].Cluster.Seeds, configs[j].Cluster.Listen)
+			}
+		}
+		open(i)
+	}
+	leader := quorumLeader(t, nodes)
+	b := nodes[leader]
+	const topic = "pressure/data"
+	sub, done := logMQTTConnect(t, b, "pressure-sub", false)
+	legacyLoadSubscribe(t, sub, topic, 1)
+	_ = sub.Close()
+	<-done
+
+	slow := (leader + 1) % len(nodes)
+	nodes[slow].Close()
+	oldLast := nodes[slow].quorumRuntime.node.LastIndex()
+	p := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+	p.TopicName, p.Qos, p.Payload = topic, 1, []byte("queued during outage")
+	if err := b.PublishMessage(p); err != nil {
+		t.Fatal(err)
+	}
+
+	journal := b.quorumRuntime.node
+	padding, err := stdjson.Marshal(struct{ SessionOp, Pad string }{"barrier", string(bytes.Repeat([]byte("x"), 960<<10))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(id string, payload []byte) uint64 {
+		t.Helper()
+		for until := time.Now().Add(18 * time.Second); ; {
+			var err error = raft.ErrNotLeader
+			for i, node := range nodes {
+				if i == slow || node.quorumRuntime.node.State() != raft.Leader {
+					continue
+				}
+				n := node.quorumRuntime.node
+				var index uint64
+				index, err = n.PublishAt(id, payload, n.HistoryTip(), 6*time.Second)
+				if err == nil {
+					return index
+				}
+				break
+			}
+			retryable := errors.Is(err, replication.ErrCompacted) || errors.Is(err, replication.ErrTimeout) ||
+				errors.Is(err, raft.ErrNotLeader) || errors.Is(err, raft.ErrLeadershipLost)
+			if !retryable || time.Now().After(until) {
+				t.Fatalf("majority publish: %v, capacity=%+v", err, journal.Capacity())
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	for batch := range 2 {
+		prior := journal.Floor()
+		for i := range 36 {
+			put(fmt.Sprintf("pressure-%d-%d", batch, i), padding)
+		}
+		for until := time.Now().Add(25 * time.Second); journal.Floor() <= max(prior, oldLast); {
+			if time.Now().After(until) {
+				t.Fatalf("offline member pinned the majority: %+v", journal.Capacity())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	for i := range 42 {
+		put(fmt.Sprintf("pressure-tail-%d", i), []byte(`{"SessionOp":"barrier"}`))
+	}
+	for i, node := range nodes {
+		if i != slow && node.quorumRuntime.node.State() == raft.Leader {
+			journal = node.quorumRuntime.node
+			break
+		}
+	}
+	if err := journal.CheckpointWAL(); err != nil {
+		t.Fatal(err)
+	}
+	last := journal.HistoryTip()
+	open(slow)
+	for until := time.Now().Add(30 * time.Second); nodes[slow].quorumRuntime.health().Cursor < last; {
+		if time.Now().After(until) {
+			for i, node := range nodes {
+				r := node.quorumRuntime
+				t.Logf("node %d: health=%+v capacity=%+v last=%d", i, r.health(), r.node.Capacity(), r.node.LastIndex())
+			}
+			t.Fatal("offline follower did not install and consume the checkpoint")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if h := nodes[slow].quorumRuntime.health(); h.TransientGaps == 0 || h.ConsumerFailed {
+		t.Fatalf("returning follower did not recover its cursor: %+v", h)
+	}
+	snapshots, err := os.ReadDir(filepath.Join(configs[slow].Cluster.Quorum.DataDir, "snapshots"))
+	if err != nil || len(snapshots) == 0 {
+		t.Fatalf("returning follower did not install a snapshot: %v", err)
+	}
+	sub, _ = logMQTTConnect(t, nodes[slow], "pressure-sub", true)
+	m, err := packets.ReadPacket(sub)
+	got, ok := m.(*packets.PublishPacket)
+	if err != nil || !ok || string(got.Payload) != string(p.Payload) {
+		t.Fatalf("durable delivery after snapshot catch-up: %#v %v", m, err)
+	}
+	ack := packets.NewControlPacket(packets.Puback).(*packets.PubackPacket)
+	ack.MessageID = got.MessageID
+	if err := ack.Write(sub); err != nil {
+		t.Fatal(err)
+	}
+	_ = sub.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if m, err := packets.ReadPacket(sub); err == nil {
+		t.Fatalf("duplicate queued delivery: %#v", m)
+	} else if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+		t.Fatalf("subscriber disconnected: %v", err)
+	}
+	_ = sub.SetDeadline(time.Now().Add(20 * time.Second))
+	published := make(chan error, 1)
+	const deliveries = 12
+	acks := make(chan uint16, deliveries)
+	acked := make(chan error, 1)
+	defer close(acks)
+	go func() {
+		ack := packets.NewControlPacket(packets.Puback).(*packets.PubackPacket)
+		for range deliveries {
+			id, ok := <-acks
+			if !ok {
+				return
+			}
+			ack.MessageID = id
+			if err := ack.Write(sub); err != nil {
+				acked <- err
+				return
+			}
+		}
+		acked <- nil
+	}()
+	go func() {
+		for i := range deliveries {
+			packet := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+			packet.TopicName, packet.Qos, packet.Payload = topic, 1, []byte(fmt.Sprint(i))
+			if err := b.PublishMessage(packet); err != nil {
+				published <- err
+				return
+			}
+		}
+		published <- nil
+	}()
+	for i := range deliveries {
+		packet, err := packets.ReadPacket(sub)
+		msg, ok := packet.(*packets.PublishPacket)
+		if err != nil || !ok || string(msg.Payload) != fmt.Sprint(i) {
+			t.Fatalf("concurrent fanout delivery %d: %#v %v", i, packet, err)
+		}
+		acks <- msg.MessageID
+	}
+	if err := <-published; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-acked; err != nil {
+		t.Fatal(err)
+	}
+	if err := packets.NewControlPacket(packets.Pingreq).Write(sub); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := packets.ReadPacket(sub); err != nil {
+		t.Fatal(err)
+	} else if _, ok := p.(*packets.PingrespPacket); !ok {
+		t.Fatalf("expected PINGRESP after fanout, got %#v", p)
+	}
+}
 
 func TestQuorumCheckpointRestoresHandshakeAndQueue(t *testing.T) {
 	configs := quorumTestConfigs(t)
