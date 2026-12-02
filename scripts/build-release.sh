@@ -32,7 +32,7 @@ if command -v git >/dev/null && revision=$(git rev-parse --verify HEAD 2>/dev/nu
     commit="$commit-dirty"
   fi
 fi
-for document in README.md LICENSE conf/hmq.config conf/cluster.md "docs/releases/$tag.md"; do
+for document in README.md LICENSE conf/hmq.config conf/cluster.md conf/admin.md docs/images/admin-console.png "docs/releases/$tag.md"; do
   test -s "$document"
 done
 stage=$(mktemp -d)
@@ -53,13 +53,15 @@ for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; d
   cp README.md "$package/README.md"
   cp LICENSE "$package/LICENSE"
   mkdir -p "$package/docs/releases"
+  mkdir -p "$package/docs/images"
   cp "docs/releases/$tag.md" "$package/docs/releases/"
-  cp conf/hmq.config conf/cluster.md "$package/conf/"
+  cp docs/images/admin-console.png "$package/docs/images/"
+  cp conf/hmq.config conf/cluster.md conf/admin.md "$package/conf/"
   # Preserve relative documentation links without copying runtime data or keys.
   while IFS= read -r -d '' document; do
     mkdir -p "$package/$(dirname "$document")"
     cp "$document" "$package/$document"
-  done < <(find broker deploy/compose -type f -name '*.md' -print0)
+  done < <(find broker deploy/compose deploy/k8s -type f -name '*.md' -print0)
   # Stable archive timestamps also make retrying the same build predictable.
   find "$package" -exec touch -t 200001010000.00 {} +
   if [[ "$os" == windows ]]; then

@@ -9,9 +9,18 @@ for [eclipse paho client](https://github.com/eclipse?utf8=%E2%9C%93&q=mqtt&type=
 MQTT 3.x and 5 clients share the existing TCP, TLS and WebSocket listeners.
 See [MQTT 5 support and negotiated limits](broker/MQTT5.md) before deployment.
 
+## Admin Console
+
+HMQ includes a read-only dashboard for live MQTT traffic by QoS, active
+connections, persistent queues, and cluster health.
+See [Admin setup](conf/admin.md) for local, Compose, and Kubernetes access.
+
+![HMQ Admin overview showing live MQTT traffic and broker runtime metrics](docs/images/admin-console.png)
+
 ## RUNNING
 For a local standalone and three-node container environment, see
-[Docker Compose deployment and tests](deploy/compose/README.md).
+[Docker Compose deployment and tests](deploy/compose/README.md) |
+[Kubernetes deployment](deploy/k8s/README.md).
 
 Use Go 1.27.4 or newer to build from source:
 

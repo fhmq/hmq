@@ -48,6 +48,7 @@ type Broker struct {
 	connectMu        sync.Mutex
 	connectLocks     map[string]*connectLock
 	config           *Config
+	admin            *adminRuntime
 	tlsConfig        *tls.Config
 	wpool            *pool.WorkerPool
 	clients          sync.Map
@@ -209,6 +210,9 @@ func NewBrokerWithSessionStorage(config *Config, backend SessionStorage) (*Broke
 		configCopy.Cluster.Quorum.Peers[id] = address
 	}
 	config = &configCopy
+	if err := validateAdminListen(config.AdminListen, config.AdminPasswordFile); err != nil {
+		return nil, err
+	}
 	if backend != nil && (config.ExperimentalSessionLogPath != "" || config.Cluster.Quorum.Enabled || config.Cluster.Listen != "") {
 		return nil, errors.New("injected session storage requires a standalone broker without a configured session log")
 	}
@@ -247,6 +251,16 @@ func NewBrokerWithSessionStorage(config *Config, backend SessionStorage) (*Broke
 		listeners:   make(map[net.Listener]struct{}),
 		connections: make(map[net.Conn]struct{}),
 		servers:     make(map[*http.Server]struct{}),
+	}
+	if config.AdminListen != "" {
+		b.admin = newAdminRuntime()
+		if config.AdminPasswordFile != "" {
+			digest, err := readAdminPassword(config.AdminPasswordFile)
+			if err != nil {
+				return nil, err
+			}
+			b.admin.password = &digest
+		}
 	}
 
 	var err error
@@ -466,6 +480,9 @@ func (b *Broker) registerConnection(c net.Conn) (admitted bool) {
 	}
 	ip := connectionIP(c)
 	if b.config != nil && (len(b.connections) >= b.config.MaxConnections || ip != "" && b.connectionsPerIP[ip] >= b.config.MaxConnectionsPerIP) {
+		if b.admin != nil {
+			b.admin.rejected.Add(1)
+		}
 		return false
 	}
 	if b.connectionsPerIP == nil {
@@ -583,6 +600,9 @@ func (b *Broker) Start() {
 
 	if b.config.HTTPPort != "" {
 		b.launch(func() { InitHTTPMoniter(b) })
+	}
+	if b.admin != nil {
+		b.launch(b.serveAdmin)
 	}
 
 	// listen client over tcp

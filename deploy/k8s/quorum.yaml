@@ -1,0 +1,157 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: hmq-peer
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: hmq
+    app.kubernetes.io/instance: hmq-quorum
+  ports:
+    - {name: cluster, port: 1993, targetPort: cluster}
+    - {name: raft, port: 2993, targetPort: raft}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hmq-quorum
+spec:
+  selector:
+    app.kubernetes.io/name: hmq
+    app.kubernetes.io/instance: hmq-quorum
+  ports:
+    - {name: mqtt, port: 1883, targetPort: mqtt}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: hmq-quorum
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hmq
+      app.kubernetes.io/instance: hmq-quorum
+---
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: apps/v1
+    kind: StatefulSet
+    metadata:
+      name: hmq-a
+    spec: &member
+      serviceName: hmq-peer
+      replicas: 1
+      updateStrategy:
+        type: OnDelete
+      selector:
+        matchLabels: &a
+          app.kubernetes.io/name: hmq
+          app.kubernetes.io/instance: hmq-quorum
+          app.kubernetes.io/component: a
+      template:
+        metadata:
+          labels: *a
+        spec: &pod
+          automountServiceAccountToken: false
+          terminationGracePeriodSeconds: 30
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          affinity:
+            podAntiAffinity:
+              preferredDuringSchedulingIgnoredDuringExecution:
+                - weight: 100
+                  podAffinityTerm:
+                    topologyKey: kubernetes.io/hostname
+                    labelSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: hmq
+                        app.kubernetes.io/instance: hmq-quorum
+          containers:
+            - name: hmq
+              image: hmq:local
+              imagePullPolicy: IfNotPresent
+              args: ["--config", "/runtime/hmq.json", "--admin-listen", "127.0.0.1:8081"]
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              ports:
+                - {name: mqtt, containerPort: 1883}
+                - {name: cluster, containerPort: 1993}
+                - {name: raft, containerPort: 2993}
+                - {name: monitor, containerPort: 8080}
+                - {name: admin, containerPort: 8081}
+              readinessProbe:
+                tcpSocket:
+                  port: mqtt
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+              volumeMounts:
+                - {name: data, mountPath: /data}
+                - {name: identity, mountPath: /runtime, readOnly: true}
+          volumes:
+            - name: identity
+              secret:
+                secretName: hmq-a-identity
+                defaultMode: 0440
+      volumeClaimTemplates:
+        - metadata:
+            name: data
+          spec:
+            accessModes: ["ReadWriteOnce"]
+            resources:
+              requests:
+                storage: 1Gi
+  - apiVersion: apps/v1
+    kind: StatefulSet
+    metadata:
+      name: hmq-b
+    spec:
+      <<: *member
+      selector:
+        matchLabels: &b
+          app.kubernetes.io/name: hmq
+          app.kubernetes.io/instance: hmq-quorum
+          app.kubernetes.io/component: b
+      template:
+        metadata:
+          labels: *b
+        spec:
+          <<: *pod
+          volumes:
+            - name: identity
+              secret:
+                secretName: hmq-b-identity
+                defaultMode: 0440
+  - apiVersion: apps/v1
+    kind: StatefulSet
+    metadata:
+      name: hmq-c
+    spec:
+      <<: *member
+      selector:
+        matchLabels: &c
+          app.kubernetes.io/name: hmq
+          app.kubernetes.io/instance: hmq-quorum
+          app.kubernetes.io/component: c
+      template:
+        metadata:
+          labels: *c
+        spec:
+          <<: *pod
+          volumes:
+            - name: identity
+              secret:
+                secretName: hmq-c-identity
+                defaultMode: 0440

@@ -1,0 +1,103 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hmq-single-config
+data:
+  hmq.json: |
+    {
+      "host": "0.0.0.0",
+      "port": "1883",
+      "httpPort": "8080",
+      "workerNum": 16,
+      "plugins": {"auth": "mock", "bridge": "none"},
+      "experimentalSessionLogPath": "/data/sessions.wal",
+      "retainedLogPath": "/data/retained.wal"
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hmq-single
+spec:
+  selector:
+    app.kubernetes.io/name: hmq
+    app.kubernetes.io/instance: hmq-single
+  ports:
+    - name: mqtt
+      port: 1883
+      targetPort: mqtt
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hmq-single-peer
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: hmq
+    app.kubernetes.io/instance: hmq-single
+  ports:
+    - name: mqtt
+      port: 1883
+      targetPort: mqtt
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: hmq-single
+spec:
+  serviceName: hmq-single-peer
+  replicas: 1
+  selector:
+    matchLabels: &labels
+      app.kubernetes.io/name: hmq
+      app.kubernetes.io/instance: hmq-single
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: hmq
+          image: hmq:local
+          imagePullPolicy: IfNotPresent
+          args: ["--config", "/runtime/hmq.json", "--admin-listen", "127.0.0.1:8081"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - {name: mqtt, containerPort: 1883}
+            - {name: monitor, containerPort: 8080}
+            - {name: admin, containerPort: 8081}
+          readinessProbe:
+            tcpSocket:
+              port: mqtt
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: config, mountPath: /runtime, readOnly: true}
+      volumes:
+        - name: config
+          configMap:
+            name: hmq-single-config
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

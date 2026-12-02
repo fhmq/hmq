@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>HMQ Admin</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/admin.js" defer></script>
+</head>
+<body>
+  <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 2v6m6-6v6M7 8h10v3a5 5 0 0 1-5 5h0a5 5 0 0 1-5-5V8Zm5 8v6M5 8h14"/></symbol>
+    <symbol id="i-network" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/><path d="M12 8v4M5 16v-4h14v4"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 21V3m-6 6 6-6 6 6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 9 5-9 5-9-5 9-5Zm9 10-9 5-9-5m18 5-9 5-9-5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 11-2l3 7M4 12l3 7a7 7 0 0 0 11-2"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14m6-14v14"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 12 7-12 7V5Z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></symbol>
+    <symbol id="i-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+  </svg>
+
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark"><svg aria-hidden="true"><use href="#i-activity"/></svg></div>
+      <div><strong>HMQ</strong><span>Admin console</span></div>
+    </div>
+    <nav aria-label="Main">
+      <a href="#overview" data-view="overview" aria-current="page"><svg aria-hidden="true"><use href="#i-grid"/></svg>Overview</a>
+      <a href="#connections" data-view="connections"><svg aria-hidden="true"><use href="#i-plug"/></svg>Connections</a>
+      <a href="#cluster" data-view="cluster"><svg aria-hidden="true"><use href="#i-network"/></svg>Cluster</a>
+    </nav>
+    <div class="sidebar-footer"><span class="dot"></span> Read-only console</div>
+  </aside>
+
+  <div class="workspace">
+    <header class="toolbar">
+      <span class="location">Broker monitor <span>/</span> <strong id="location">Overview</strong></span>
+      <div class="tools">
+        <span id="live-state" class="live" data-tone="neutral" role="status"><span class="dot"></span><span id="live-label">Connecting</span></span>
+        <button type="button" id="refresh" class="icon-button" title="Refresh now" aria-label="Refresh now"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button>
+        <button type="button" id="pause" class="icon-button" title="Pause auto-refresh" aria-label="Pause auto-refresh" aria-pressed="false"><svg aria-hidden="true"><use id="pause-icon" href="#i-pause"/></svg></button>
+      </div>
+    </header>
+    <main>
+      <div class="page-heading">
+        <div>
+          <div class="eyebrow">HMQ broker</div>
+          <h1 id="page-title">Overview</h1>
+        </div>
+        <div class="node-summary">
+          <span id="broker-mode">Connecting</span>
+          <span class="subtle" id="node-id"></span>
+        </div>
+      </div>
+      <div id="notice" role="alert" class="notice" hidden></div>
+
+      <section id="view-overview" aria-labelledby="page-title">
+        <div class="metrics">
+          <article><div class="metric-label"><svg aria-hidden="true"><use href="#i-plug"/></svg>Connected clients</div><strong id="clients-count">--</strong><span id="socket-detail" class="subtle">Admitted sockets</span></article>
+          <article><div class="metric-label"><svg aria-hidden="true"><use href="#i-down"/></svg>Received PUBLISH</div><strong id="received-count">--</strong><span id="received-detail" class="subtle">Payload bytes</span></article>
+          <article><div class="metric-label"><svg aria-hidden="true"><use href="#i-up"/></svg>Sent PUBLISH</div><strong id="sent-count">--</strong><span id="sent-detail" class="subtle">Payload bytes</span></article>
+          <article><div class="metric-label"><svg aria-hidden="true"><use href="#i-layers"/></svg>Persistent backlog</div><strong id="queued-count">--</strong><span id="queue-detail" class="subtle">Queued payload and metadata</span></article>
+        </div>
+
+        <div class="overview-grid">
+          <section class="chart-panel" aria-labelledby="traffic-title">
+            <div class="panel-heading">
+              <div><h2 id="traffic-title">Message traffic</h2><div class="subtle">PUBLISH packets / second</div></div>
+              <div class="segments" aria-label="Time window">
+                <button type="button" data-window="60" aria-pressed="false">1 min</button>
+                <button type="button" data-window="120" aria-pressed="true">2 min</button>
+              </div>
+            </div>
+            <div class="chart-wrap">
+              <canvas id="traffic" role="img" aria-label="Received and sent PUBLISH rates over time"></canvas>
+            </div>
+            <div class="legend"><span><i class="received"></i>Received <strong id="receive-rate">--</strong></span><span><i class="sent"></i>Sent <strong id="send-rate">--</strong></span></div>
+          </section>
+          <section class="detail-panel" aria-labelledby="runtime-title">
+            <h2 id="runtime-title">Broker runtime</h2>
+            <dl id="runtime"><div><dt>Uptime</dt><dd>--</dd></div><div><dt>Go heap objects</dt><dd>--</dd></div><div><dt>Goroutines</dt><dd>--</dd></div></dl>
+            <h2>Backpressure</h2>
+            <dl id="backpressure"><div><dt>Quota rejections</dt><dd>--</dd></div><div><dt>Slow consumer disconnects</dt><dd>--</dd></div><div><dt>Rejected sockets</dt><dd>--</dd></div></dl>
+          </section>
+        </div>
+
+        <div class="overview-grid lower-grid">
+          <section aria-labelledby="qos-title">
+            <h2 id="qos-title">Publish by QoS</h2>
+            <div class="table-wrap">
+              <table><thead><tr><th scope="col">QoS</th><th scope="col" class="numeric">Received</th><th scope="col" class="numeric">Sent</th></tr></thead><tbody id="qos"></tbody></table>
+            </div>
+          </section>
+          <section class="detail-panel" aria-labelledby="durability-title">
+            <h2 id="durability-title">Durable sessions</h2>
+            <dl id="durability"></dl>
+          </section>
+        </div>
+      </section>
+
+      <section id="view-connections" aria-labelledby="page-title" hidden>
+        <div class="section-toolbar">
+          <label class="search"><svg aria-hidden="true"><use href="#i-search"/></svg><input id="client-filter" type="search" aria-label="Client ID prefix" placeholder="Client ID prefix" maxlength="256" autocomplete="off"></label>
+          <span class="subtle" id="connection-total">-- clients connected</span>
+        </div>
+        <div class="table-wrap" tabindex="0" aria-label="Connected clients">
+          <table><thead><tr><th scope="col">Client ID</th><th scope="col">Protocol</th><th scope="col">Session</th><th scope="col" class="numeric">Inflight</th><th scope="col">Last packet</th></tr></thead><tbody id="connection-rows"><tr><td colspan="5" class="empty">Loading connections</td></tr></tbody></table>
+        </div>
+        <div class="pagination"><span class="subtle" id="page-number">Page 1</span><button type="button" id="previous" class="icon-button" title="Previous page" aria-label="Previous page" disabled><svg aria-hidden="true"><use href="#i-left"/></svg></button><button type="button" id="next" class="icon-button" title="Next page" aria-label="Next page" disabled><svg aria-hidden="true"><use href="#i-right"/></svg></button></div>
+      </section>
+
+      <section id="view-cluster" aria-labelledby="page-title" hidden>
+        <div class="cluster-summary" id="cluster-summary"></div>
+        <section class="cluster-section" aria-labelledby="peers-title">
+          <h2 id="peers-title">Connected peers</h2>
+          <div class="table-wrap"><table><thead><tr><th scope="col">Node ID</th><th scope="col">Direction</th><th scope="col">Role</th></tr></thead><tbody id="peers"></tbody></table></div>
+        </section>
+        <div id="quorum-section" class="overview-grid lower-grid" hidden>
+          <section aria-labelledby="raft-title"><h2 id="raft-title">Raft member cursors</h2><div class="table-wrap"><table><thead><tr><th scope="col">Node ID</th><th scope="col" class="numeric">Durable cursor</th></tr></thead><tbody id="cursors"></tbody></table></div></section>
+          <section class="detail-panel"><h2>Raft history</h2><dl id="raft"></dl></section>
+        </div>
+      </section>
+
+      <footer><span>This node</span><time id="updated">Waiting for data</time></footer>
+    </main>
+  </div>
+</body>
+</html>

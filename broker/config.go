@@ -30,6 +30,8 @@ type Config struct {
 	MaxConnectionsPerIP   int       `json:"maxConnectionsPerIP"`
 	Worker                int       `json:"workerNum"`
 	HTTPPort              string    `json:"httpPort"`
+	AdminListen           string    `json:"adminListen"`
+	AdminPasswordFile     string    `json:"adminPasswordFile"`
 	Host                  string    `json:"host"`
 	Port                  string    `json:"port"`
 	Cluster               RouteInfo `json:"cluster"`
@@ -134,6 +136,8 @@ func ConfigureConfig(args []string) (*Config, error) {
 	fs.IntVar(&config.Worker, "worker", 1024, "worker num to process message, perfer (client num)/10.")
 	fs.StringVar(&config.HTTPPort, "httpport", "", "Port to listen on.")
 	fs.StringVar(&config.HTTPPort, "hp", "", "Port to listen on.")
+	fs.StringVar(&config.AdminListen, "admin-listen", "", "Listen address for the read-only admin dashboard.")
+	fs.StringVar(&config.AdminPasswordFile, "admin-password-file", "", "Password file for the read-only admin dashboard.")
 	fs.StringVar(&config.Port, "port", "1883", "Port to listen on.")
 	fs.StringVar(&config.Port, "p", "1883", "Port to listen on.")
 	fs.StringVar(&config.UnixFilePath, "unixfilepath", "", "unix sock to listen on.")
@@ -183,6 +187,14 @@ func ConfigureConfig(args []string) (*Config, error) {
 		if e != nil {
 			return nil, e
 		} else {
+			fs.Visit(func(f *flag.Flag) {
+				switch f.Name {
+				case "admin-listen":
+					tmpConfig.AdminListen = config.AdminListen
+				case "admin-password-file":
+					tmpConfig.AdminPasswordFile = config.AdminPasswordFile
+				}
+			})
 			config = tmpConfig
 		}
 	}
@@ -262,6 +274,9 @@ func (p *Plugins) UnmarshalJSON(b []byte) error {
 }
 
 func (config *Config) check() error {
+	if err := validateAdminListen(config.AdminListen, config.AdminPasswordFile); err != nil {
+		return err
+	}
 	if err := validateSessionLogPath(config); err != nil {
 		return err
 	}

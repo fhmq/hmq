@@ -17,12 +17,12 @@ docker compose -f deploy/compose/compose.yaml --profile single --profile cluster
 Use only `--profile single` for standalone, or `--profile cluster` for the three
 quorum nodes. Run both profiles for the complete test suite below.
 
-| Service | MQTT endpoint | Diagnostic HTTP |
-| --- | --- | --- |
-| single | 127.0.0.1:11883 | 127.0.0.1:18080 |
-| a | 127.0.0.1:21883 | 127.0.0.1:28080 |
-| b | 127.0.0.1:31883 | 127.0.0.1:38080 |
-| c | 127.0.0.1:41883 | 127.0.0.1:48080 |
+| Service | MQTT endpoint | Diagnostic HTTP | Admin |
+| --- | --- | --- | --- |
+| single | 127.0.0.1:11883 | 127.0.0.1:18080 | [18081](http://127.0.0.1:18081/) |
+| a | 127.0.0.1:21883 | 127.0.0.1:28080 | [28081](http://127.0.0.1:28081/) |
+| b | 127.0.0.1:31883 | 127.0.0.1:38080 | [38081](http://127.0.0.1:38081/) |
+| c | 127.0.0.1:41883 | 127.0.0.1:48080 | [48081](http://127.0.0.1:48081/) |
 
 All published ports bind to loopback. Cluster and Raft ports are internal only.
 Each node has its own data volume. The init service generates a local CA, distinct
@@ -31,13 +31,34 @@ The CA private key is not saved. Certificates and configurations are preserved o
 subsequent starts; private files are readable by the broker's UID 65532.
 For a deployment created before session persistence was enabled, use a fresh
 Compose project instead of reusing its Raft volumes. Set `COMPOSE_PROJECT_NAME`
-and, to run alongside another deployment, set `HMQ_{SINGLE,A,B,C}_{MQTT,HTTP}_PORT`
+and, to run alongside another deployment, set `HMQ_{SINGLE,A,B,C}_{MQTT,HTTP,ADMIN}_PORT`
 for both Compose and the test runner. `HMQ_COMPOSE_IMAGE` can isolate the image tag.
 
 ```sh
 curl http://127.0.0.1:28080/api/v1/cluster/quorum
 curl http://127.0.0.1:28080/api/v1/cluster
 ```
+
+## Admin console
+
+Open the Admin link for the node you want to monitor. Log in as `admin` using
+the random password stored in the runtime volume. Retrieve it locally with:
+
+```sh
+docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T init cat /runtime/admin-password
+```
+
+When upgrading an existing Compose project, run the updated initializer once
+before recreating the brokers. It adds the password without replacing the
+certificates, configuration, or data volumes:
+
+```sh
+docker compose -f deploy/compose/compose.yaml run --rm --no-deps init
+```
+
+Admin listens on the container network so Docker can forward it, requires
+authentication for every request, and is published only on host loopback. Do
+not change the published addresses to expose it publicly.
 
 ## Functional and cluster tests
 
@@ -52,6 +73,8 @@ Compose executable if needed. Docker context / `DOCKER_HOST` are inherited.
 
 Tests create real host-to-container MQTT connections and exercise:
 
+- Authenticated Admin dashboards on all four nodes, including live standalone
+  traffic metrics and rejection of unauthenticated requests.
 - Standalone MQTT 3.1.1 QoS0/1/2, wildcard subscriptions and retained replay;
   MQTT 5 Will publication after an abrupt connection close.
 - MQTT 5 QoS1, user/content-type property forwarding and mixed-version delivery,

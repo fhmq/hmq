@@ -7,3 +7,5 @@ hmq.exe
 **/*.wal
 **/*.pem
 **/*.key
+**/hmq-identities.yaml
+**/admin-password

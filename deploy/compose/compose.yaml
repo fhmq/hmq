@@ -19,26 +19,26 @@ services:
   single:
     <<: *broker
     profiles: [single]
-    command: [--config, /runtime/single.json]
-    ports: ["127.0.0.1:${HMQ_SINGLE_MQTT_PORT:-11883}:1883", "127.0.0.1:${HMQ_SINGLE_HTTP_PORT:-18080}:8080"]
+    command: [--config, /runtime/single.json, --admin-listen, "0.0.0.0:8081", --admin-password-file, /runtime/admin-password]
+    ports: ["127.0.0.1:${HMQ_SINGLE_MQTT_PORT:-11883}:1883", "127.0.0.1:${HMQ_SINGLE_HTTP_PORT:-18080}:8080", "127.0.0.1:${HMQ_SINGLE_ADMIN_PORT:-18081}:8081"]
     volumes: ["runtime:/runtime:ro", "single-data:/data"]
   a:
     <<: *broker
     profiles: [cluster]
-    command: [--config, /runtime/a.json]
-    ports: ["127.0.0.1:${HMQ_A_MQTT_PORT:-21883}:1883", "127.0.0.1:${HMQ_A_HTTP_PORT:-28080}:8080"]
+    command: [--config, /runtime/a.json, --admin-listen, "0.0.0.0:8081", --admin-password-file, /runtime/admin-password]
+    ports: ["127.0.0.1:${HMQ_A_MQTT_PORT:-21883}:1883", "127.0.0.1:${HMQ_A_HTTP_PORT:-28080}:8080", "127.0.0.1:${HMQ_A_ADMIN_PORT:-28081}:8081"]
     volumes: ["runtime:/runtime:ro", "a-data:/data"]
   b:
     <<: *broker
     profiles: [cluster]
-    command: [--config, /runtime/b.json]
-    ports: ["127.0.0.1:${HMQ_B_MQTT_PORT:-31883}:1883", "127.0.0.1:${HMQ_B_HTTP_PORT:-38080}:8080"]
+    command: [--config, /runtime/b.json, --admin-listen, "0.0.0.0:8081", --admin-password-file, /runtime/admin-password]
+    ports: ["127.0.0.1:${HMQ_B_MQTT_PORT:-31883}:1883", "127.0.0.1:${HMQ_B_HTTP_PORT:-38080}:8080", "127.0.0.1:${HMQ_B_ADMIN_PORT:-38081}:8081"]
     volumes: ["runtime:/runtime:ro", "b-data:/data"]
   c:
     <<: *broker
     profiles: [cluster]
-    command: [--config, /runtime/c.json]
-    ports: ["127.0.0.1:${HMQ_C_MQTT_PORT:-41883}:1883", "127.0.0.1:${HMQ_C_HTTP_PORT:-48080}:8080"]
+    command: [--config, /runtime/c.json, --admin-listen, "0.0.0.0:8081", --admin-password-file, /runtime/admin-password]
+    ports: ["127.0.0.1:${HMQ_C_MQTT_PORT:-41883}:1883", "127.0.0.1:${HMQ_C_HTTP_PORT:-48080}:8080", "127.0.0.1:${HMQ_C_ADMIN_PORT:-48081}:8081"]
     volumes: ["runtime:/runtime:ro", "c-data:/data"]
 volumes:
   runtime:

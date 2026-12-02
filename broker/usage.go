@@ -10,6 +10,8 @@ Broker Options:
     -ws, --wsport <port>              Use port for websocket monitoring
     -wsp,--wspath <path>              Use path for websocket monitoring
     -c,  --config <file>              Configuration file
+         --admin-listen <address>    Read-only dashboard (disabled by default)
+         --admin-password-file <file>  Required when admin listens beyond loopback
 
 Logging Options:
     -d, --debug <bool>                Enable debugging output (default false)

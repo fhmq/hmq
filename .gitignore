@@ -11,3 +11,5 @@ hmq.exe
 *.swo
 *.swp
 *.swn
+hmq-identities.yaml
+admin-password

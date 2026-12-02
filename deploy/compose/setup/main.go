@@ -23,19 +23,38 @@ func check(err error) {
 	}
 }
 func main() {
-	if len(os.Args) != 2 {
-		panic("usage: setup RUNTIME_DIRECTORY")
+	kubernetes := len(os.Args) == 3 && os.Args[2] == "--kubernetes"
+	if len(os.Args) != 2 && !kubernetes {
+		panic("usage: setup RUNTIME_DIRECTORY [--kubernetes]")
 	}
-	dir := os.Args[1]
+	generate(os.Args[1], "/runtime", kubernetes)
+}
+
+func generate(dir, runtimeDir string, kubernetes bool) {
+	check(os.MkdirAll(dir, 0755))
+	if !kubernetes {
+		check(createComposeAdminPassword(dir, 65532, 65532))
+	}
 	if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
 		fmt.Println("existing local credentials preserved")
 		return
 	}
-	check(os.MkdirAll(dir, 0755))
 	write := func(name string, data []byte) {
 		path := filepath.Join(dir, name)
 		check(os.WriteFile(path, data, 0600))
-		check(os.Chown(path, 65532, 65532))
+		if !kubernetes {
+			check(os.Chown(path, 65532, 65532))
+		}
+	}
+	host := func(id string) string {
+		if kubernetes {
+			return "hmq-" + id + "-0.hmq-peer"
+		}
+		return id
+	}
+	clusterID := "compose-local"
+	if kubernetes {
+		clusterID = "kube-hmq"
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	check(err)
@@ -58,7 +77,7 @@ func main() {
 			check(err)
 			uri, err := url.Parse("urn:hmq:node:" + id)
 			check(err)
-			leaf := &x509.Certificate{SerialNumber: big.NewInt(int64(i + 1)), Subject: pkix.Name{CommonName: id}, DNSNames: []string{id}, URIs: []*url.URL{uri}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
+			leaf := &x509.Certificate{SerialNumber: big.NewInt(int64(i + 1)), Subject: pkix.Name{CommonName: id}, DNSNames: []string{host(id)}, URIs: []*url.URL{uri}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
 			cert, err := x509.CreateCertificate(rand.Reader, leaf, ca, &k.PublicKey, key)
 			check(err)
 			write(id+".pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert}))
@@ -66,12 +85,14 @@ func main() {
 			check(err)
 			write(id+".key", pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: priv}))
 			seeds := []string{}
+			peers := map[string]string{}
 			for _, peer := range []string{"a", "b", "c"} {
+				peers[peer] = host(peer) + ":2993"
 				if peer != id {
-					seeds = append(seeds, peer+":1993")
+					seeds = append(seeds, host(peer)+":1993")
 				}
 			}
-			cfg["cluster"] = map[string]any{"nodeID": id, "clusterID": "compose-local", "secret": hex.EncodeToString(secret), "listen": id + ":1993", "seeds": seeds, "tls": map[string]string{"certFile": "/runtime/" + id + ".pem", "keyFile": "/runtime/" + id + ".key", "caFile": "/runtime/ca.pem"}, "quorum": map[string]any{"enabled": true, "sessionPersistence": true, "dataDir": "/data/quorum", "listen": id + ":2993", "peers": map[string]string{"a": "a:2993", "b": "b:2993", "c": "c:2993"}}}
+			cfg["cluster"] = map[string]any{"nodeID": id, "clusterID": clusterID, "secret": hex.EncodeToString(secret), "listen": host(id) + ":1993", "seeds": seeds, "tls": map[string]string{"certFile": filepath.Join(runtimeDir, id+".pem"), "keyFile": filepath.Join(runtimeDir, id+".key"), "caFile": filepath.Join(runtimeDir, "ca.pem")}, "quorum": map[string]any{"enabled": true, "sessionPersistence": true, "dataDir": "/data/quorum", "listen": host(id) + ":2993", "peers": peers}}
 		}
 		data, err := json.MarshalIndent(cfg, "", "  ")
 		check(err)
@@ -79,4 +100,39 @@ func main() {
 	}
 	write("ready", []byte("local evaluation only\n"))
 	fmt.Println("generated isolated local certificates and configuration")
+}
+
+func createComposeAdminPassword(dir string, uid, gid int) error {
+	dest := filepath.Join(dir, "admin-password")
+	if _, err := os.Stat(dest); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	data := make([]byte, 32)
+	if _, err := rand.Read(data); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".admin-password-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = fmt.Fprintln(f, hex.EncodeToString(data))
+	if err == nil && uid >= 0 {
+		err = f.Chown(uid, gid)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Link(f.Name(), dest); !os.IsExist(err) {
+		return err
+	}
+	return nil
 }

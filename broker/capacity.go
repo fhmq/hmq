@@ -15,6 +15,7 @@ type brokerCapacity struct {
 	PersistentSessions        *sessionstore.Capacity `json:"persistentSessions,omitempty"`
 	SessionQuota              sessionstore.Limits    `json:"sessionQuota"`
 	OldestQueuedAgeSeconds    *float64               `json:"oldestQueuedAgeSeconds,omitempty"`
+	ConnectedClients          int                    `json:"connectedClients"`
 	ConnectedOutboundInflight int                    `json:"connectedOutboundInflight"`
 	SlowConsumerDisconnects   uint64                 `json:"slowConsumerDisconnects"`
 	QuotaRejections           uint64                 `json:"quotaRejections"`
@@ -42,6 +43,7 @@ func (b *Broker) capacity() brokerCapacity {
 	}
 	b.clients.Range(func(_, v any) bool {
 		if c, ok := v.(*client); ok {
+			out.ConnectedClients++
 			out.ConnectedOutboundInflight += int(c.inflightCount.Load())
 		}
 		return true

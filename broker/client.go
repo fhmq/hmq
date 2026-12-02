@@ -330,6 +330,9 @@ func ProcessMessage(msg *Message) {
 	case *packets.ConnackPacket:
 	case *packets.ConnectPacket:
 	case *packets.PublishPacket:
+		if c.typ == CLIENT && c.broker != nil && c.broker.admin != nil {
+			c.broker.admin.received.record(ca)
+		}
 		c.ProcessPublish(ca)
 	case *packets.PubackPacket:
 		c.outboundSendMu.Lock()
@@ -1054,7 +1057,13 @@ func (c *client) WriterPacket(packet packets.ControlPacket) (result error) {
 		_ = conn.SetWriteDeadline(time.Time{})
 		c.mu.Unlock()
 	}()
-	return c.writeClientPacket(w, packet)
+	result = c.writeClientPacket(w, packet)
+	if result == nil && c.typ == CLIENT && c.broker != nil && c.broker.admin != nil {
+		if publish, ok := packet.(*packets.PublishPacket); ok {
+			c.broker.admin.sent.record(publish)
+		}
+	}
+	return result
 }
 
 // beginTakeover stops queued writes and wakes an active write before acquiring the route lock.

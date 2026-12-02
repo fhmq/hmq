@@ -20,6 +20,7 @@ import (
 
 var ports = map[string]int{"single": 11883, "a": 21883, "b": 31883, "c": 41883}
 var monitors = map[string]int{"single": 18080, "a": 28080, "b": 38080, "c": 48080}
+var admins = map[string]int{"single": 18081, "a": 28081, "b": 38081, "c": 48081}
 
 func enabled(t *testing.T) {
 	t.Helper()
@@ -28,7 +29,7 @@ func enabled(t *testing.T) {
 	}
 	for _, node := range []string{"single", "a", "b", "c"} {
 		prefix := "HMQ_" + strings.ToUpper(node)
-		for suffix, table := range map[string]map[string]int{"_MQTT_PORT": ports, "_HTTP_PORT": monitors} {
+		for suffix, table := range map[string]map[string]int{"_MQTT_PORT": ports, "_HTTP_PORT": monitors, "_ADMIN_PORT": admins} {
 			if value := os.Getenv(prefix + suffix); value != "" {
 				port, err := strconv.Atoi(value)
 				if err != nil || port < 1 || port > 65535 {
@@ -43,6 +44,13 @@ func compose(t *testing.T, args ...string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
+	out, err := composeCommand(ctx, args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("compose %v: %v\n%s", args, err, out)
+	}
+}
+
+func composeCommand(ctx context.Context, args ...string) *exec.Cmd {
 	bin := os.Getenv("COMPOSE_BIN")
 	prefix := []string{}
 	if bin == "" {
@@ -55,9 +63,59 @@ func compose(t *testing.T, args ...string) {
 	}
 	argv := append(prefix, "-f", "../compose.yaml", "--profile", "single", "--profile", "cluster")
 	argv = append(argv, args...)
-	out, err := exec.CommandContext(ctx, bin, argv...).CombinedOutput()
+	return exec.CommandContext(ctx, bin, argv...)
+}
+
+func TestAdminDashboard(t *testing.T) {
+	enabled(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	raw, err := composeCommand(ctx, "run", "--rm", "--no-deps", "-T", "init", "cat", "/runtime/admin-password").Output()
 	if err != nil {
-		t.Fatalf("compose %v: %v\n%s", args, err, out)
+		t.Fatal("could not read the Compose Admin password")
+	}
+	password := strings.TrimSpace(string(raw))
+	if len(password) != 64 {
+		t.Fatal("invalid Compose Admin password")
+	}
+	exchange(t, "single", "single", 1, false)
+	for _, node := range []string{"single", "a", "b", "c"} {
+		t.Run(node, func(t *testing.T) {
+			base := fmt.Sprintf("http://127.0.0.1:%d", admins[node])
+			httpClient := &http.Client{Timeout: 4 * time.Second}
+			req, err := http.NewRequest("GET", base+"/api/v1/overview", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("overview without credentials: HTTP %d", resp.StatusCode)
+			}
+			req.SetBasicAuth("admin", password)
+			resp, err = httpClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			var state struct {
+				Mode, NodeID   string
+				Received, Sent struct{ Packets uint64 }
+			}
+			if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&state) != nil {
+				t.Fatalf("invalid authenticated overview: HTTP %d", resp.StatusCode)
+			}
+			if node == "single" {
+				if state.Mode != "Standalone" || state.Received.Packets == 0 || state.Sent.Packets == 0 {
+					t.Fatalf("missing live standalone metrics: %+v", state)
+				}
+			} else if state.Mode != "Raft quorum" || state.NodeID != node {
+				t.Fatalf("wrong quorum dashboard: %+v", state)
+			}
+		})
 	}
 }
 func client(t *testing.T, node string) mqtt.Client {
